@@ -43,6 +43,7 @@ classifiers = [
     "Topic :: System :: Systems Administration",
 ]
 dependencies = [
+    "cryptography>=42.0",
     "filelock>=3.12",
     "pycryptodome",
     "requests",
