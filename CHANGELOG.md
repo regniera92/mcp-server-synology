@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+- **`MCP_HTTP_ALLOWED_CLIENT_IPS` — pin the HTTP endpoint's callers by IP or CIDR.** A comma-separated
+  allow-list (bare addresses or networks); when set, requests from any other source address are refused
+  with `403 client_ip_not_allowed` before reaching any tool, and a malformed entry aborts startup. Empty
+  (the default) keeps today's behaviour: the endpoint is open to anyone who can reach it. The real caller
+  behind a reverse proxy is read from `X-Forwarded-For` (first token), trusted only from loopback/private
+  peers so a direct public client cannot spoof its way in. The browser-facing sign-in routes (`/login`,
+  `/relogin`, `/authorize`, `/health` — added with multi-user mode) are exempt; `/mcp` and the OAuth
+  token/registration routes are always filtered. See `src/caller_filter.py` and the README Security note.
+
 ### Changed
 - **The usage skill is replaced by an Agent usage section in the README** — `skills/synology-nas/`
   is removed. Its tool-selection, targeting/auth, path, destructive-confirmation and Container

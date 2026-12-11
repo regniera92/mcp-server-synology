@@ -73,4 +73,4 @@ where = ["src"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
-py-modules = ["mcp_server", "config", "multiclient_bridge", "audit", "confirm", "tool_policy", "trash", "paths", "tool_safety"]
+py-modules = ["mcp_server", "config", "multiclient_bridge", "audit", "caller_filter", "confirm", "tool_policy", "trash", "paths", "tool_safety"]

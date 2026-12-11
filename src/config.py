@@ -13,6 +13,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
+from caller_filter import parse_allowed_networks
 from paths import normalize_roots
 
 # Setup logger
@@ -69,6 +70,18 @@ class SynologyConfig:
             for o in os.getenv("MCP_HTTP_ALLOWED_ORIGINS", "").split(",")
             if o.strip()
         ]
+        # Comma-separated client IP / CIDR allow-list for the Streamable HTTP
+        # endpoint (src/caller_filter.py). Empty (the default) leaves the
+        # endpoint open to anyone who can reach it; set it to pin the fixed
+        # callers of a deployment — the reverse proxy or the Open Web UI
+        # backend. Validated here so a malformed entry aborts startup instead
+        # of silently widening or narrowing access.
+        self.http_allowed_client_ips = [
+            part.strip()
+            for part in os.getenv("MCP_HTTP_ALLOWED_CLIENT_IPS", "").split(",")
+            if part.strip()
+        ]
+        parse_allowed_networks(self.http_allowed_client_ips)
 
         # Legacy single-NAS env vars (still supported as fallback)
         self.synology_url = os.getenv("SYNOLOGY_URL")

@@ -40,6 +40,10 @@ services:
       # set these to your expected Host and Origin headers:
       # - MCP_HTTP_ALLOWED_HOSTS=synology-mcp.example.com
       # - MCP_HTTP_ALLOWED_ORIGINS=https://synology-mcp.example.com
+      # Pin the callers by source address (IP or CIDR, comma-separated).
+      # Uncomment and set to the reverse proxy's address for this deployment;
+      # empty leaves the endpoint open to anyone who can reach the port:
+      # - MCP_HTTP_ALLOWED_CLIENT_IPS=127.0.0.1
       - XDG_CONFIG_HOME=/home/mcpuser/.config
       # Required: Synology NAS connection
       - SYNOLOGY_URL=https://your-nas.example.com:5001

@@ -307,9 +307,17 @@ The server does **not** implement any application-level authentication — anyth
 
 - Keep it on a private network or behind a VPN
 - Leave the published port on loopback (`docker-compose.http.yml` binds `127.0.0.1:8765`) so only a same-host reverse proxy can reach it
+- Set `MCP_HTTP_ALLOWED_CLIENT_IPS` to pin the callers of the endpoint by IP or CIDR (below)
 - Use the reverse proxy to enforce an IP allow-list
 - Add Basic Auth / mTLS / OAuth2 proxy at the reverse proxy layer
 - Use a dedicated low-privilege DSM user (already recommended in the security warning above)
+
+`MCP_HTTP_ALLOWED_CLIENT_IPS` is a comma-separated list of IP addresses or CIDR networks (for a deployment whose callers do not move: the reverse proxy host, the Open Web UI backend). Empty — the default — leaves the endpoint open to anyone who can reach it; when set, every request from an address outside the list is refused with `403 client_ip_not_allowed` before it reaches any tool, OAuth route or login page. Malformed entries abort startup rather than silently widening access.
+
+Two details matter when placing this in front of a reverse proxy:
+
+- **Address resolution.** The TCP peer seen by the server is the proxy, so the real caller is read from `X-Forwarded-For` (first token) — but only when the peer is loopback or private, the proxy case. A direct public peer's `X-Forwarded-For` is ignored, so a client cannot spoof its way into the list. Keep the port loopback-only (the compose default), or run the server behind a proxy that overwrites the header; otherwise a directly-reachable endpoint lets a client present any peer address it can control.
+- **Exempt routes.** `/login`, `/relogin`, `/authorize` and `/health` are not IP-filtered: users sign in from their own browsers, whose addresses are not the fixed caller this setting pins, and those routes carry no authority without a transaction the server itself issued. The authoritative endpoints — `/mcp`, and the OAuth token/registration routes — are always filtered.
 
 ## 🌟 Xiaozhi Integration
 

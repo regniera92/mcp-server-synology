@@ -1417,3 +1417,34 @@ class TestDisabledToolDomains:
                 with patch.object(Path, "exists", return_value=False):
                     cfg = config_module.SynologyConfig()
         assert cfg.disabled_tool_domains == ()
+
+
+class TestClientIpAllowList:
+    """MCP_HTTP_ALLOWED_CLIENT_IPS wiring: env -> config, validated at load."""
+
+    def _load(self, **env):
+        import config as config_module
+
+        reload_config()
+        with clear_env(**env):
+            with patch.object(config_module.os.path, "exists", return_value=False):
+                with patch.object(Path, "exists", return_value=False):
+                    return config_module.SynologyConfig()
+
+    def test_env_is_parsed_into_a_list(self):
+        cfg = self._load(MCP_HTTP_ALLOWED_CLIENT_IPS=" 10.0.0.5 , 10.0.0.0/24 ,, fd00::/8 ")
+        assert cfg.http_allowed_client_ips == ["10.0.0.5", "10.0.0.0/24", "fd00::/8"]
+
+    def test_absent_means_open(self):
+        cfg = self._load()
+        assert cfg.http_allowed_client_ips == []
+
+    def test_valid_entries_pass(self):
+        cfg = self._load(MCP_HTTP_ALLOWED_CLIENT_IPS="127.0.0.1,192.168.1.0/24,::1,fd00::/8")
+        assert len(cfg.http_allowed_client_ips) == 4
+
+    def test_malformed_entry_aborts_startup(self):
+        # Fail closed like the write-root list: a typo must not silently
+        # widen or narrow who may reach the endpoint.
+        with pytest.raises(ValueError, match="not a valid IP address or CIDR"):
+            self._load(MCP_HTTP_ALLOWED_CLIENT_IPS="10.0.0.0/24,not-an-ip")

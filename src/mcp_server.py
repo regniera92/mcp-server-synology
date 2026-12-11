@@ -25,6 +25,7 @@ from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, Pa
 from appportal import SynologyReverseProxy
 from audit import AuditLog, AuditUnavailableError, redact
 from auth import SynologyAuth
+from caller_filter import EXEMPT_PATHS, CallerFilter
 from config import config
 from confirm import ConfirmationError, ConfirmationTokens, load_secret
 from container import SynologyContainer
@@ -2569,6 +2570,17 @@ class SynologyMCPServer:
                 host=host,
                 transport_security=transport_security,
             )
+            if config.http_allowed_client_ips:
+                # Pin the callers of this endpoint by source address. Wraps the
+                # whole app, so /mcp, the OAuth routes and the login pages are
+                # all covered (browser-facing sign-in routes stay exempt — see
+                # caller_filter). Not set = open to anyone who can reach it.
+                app = CallerFilter(app, config.http_allowed_client_ips)
+                logger.info(
+                    "Client IP allow-list active: %s (exempt: %s)",
+                    ", ".join(config.http_allowed_client_ips),
+                    ", ".join(sorted(EXEMPT_PATHS)),
+                )
             logger.info(
                 f"Starting Streamable HTTP MCP server on http://{config.http_host}:{config.http_port}{config.http_path}"
             )
