@@ -6,7 +6,7 @@
 > (S-03 scrubbing, S-04 trusted proxies, S-09 state layer + registry resolver,
 > S-17 docs). The findings below are kept as the point-in-time record; the
 > amendments are normative in `MULTI_USER_PLAN.md` §14. S-02's conditions
-> (proxy auth / internal-only URL for `syno-mcp.genci.fr`) and the OWUI
+> (proxy auth / internal-only URL for `syno-mcp.example.com`) and the OWUI
 > elicitation check remain operator-side deployment requirements.
 
 **Date:** 2026-12-13
@@ -14,10 +14,10 @@
 **Scope:** privacy, security, and cautions for deploying the server for **multiple users**
 **Planned topology (operator-supplied, corrected 2026-12-13):**
 
-- Synology MCP server at `https://syno-mcp.genci.fr` (Streamable HTTP), **LAN/VPN only**
-- Sibling Zimbra MCP server at `https://zimbra-mcp.genci.fr` (same pattern, separate repo)
-- Open Web UI at `https://gencia.genci.fr` connecting as the MCP client, **same machine / Docker network**
-- The Synology **NAS (DSM interface)** lives at `https://synogenci.genci.fr` — it is the *fleet* target the MCP server talks to, a different hostname from the MCP endpoint. (Earlier revisions of this document conflated the two; every MCP-endpoint reference has been corrected to `syno-mcp.genci.fr`.)
+- Synology MCP server at `https://syno-mcp.example.com` (Streamable HTTP), **LAN/VPN only**
+- Sibling Zimbra MCP server at `https://zimbra-mcp.example.com` (same pattern, separate repo)
+- Open Web UI at `https://owui.example.com` connecting as the MCP client, **same machine / Docker network**
+- The Synology **NAS (DSM interface)** lives at `https://nas.example.com` — it is the *fleet* target the MCP server talks to, a different hostname from the MCP endpoint. (Earlier revisions of this document conflated the two; every MCP-endpoint reference has been corrected to `syno-mcp.example.com`.)
 - Requirement: **multiple humans, each acting with their own Synology DSM account** (per-user rights + attribution)
 - Current work runs on a **local development stack** (localhost: Open Web UI `:8080`, zimbra-mcp `:8000`, synology-mcp `:8766`); the production URLs above are the deployment targets, not in use yet.
 
@@ -43,7 +43,7 @@ Every load-bearing claim in all three reviews was re-verified against the source
 The decisive facts, all confirmed in code:
 
 1. **Multi-user mode does not exist in the shipped runtime.** `src/multiuser/` (OAuth provider, encrypted state store, session registry) is phases 1–2 of `MULTI_USER_PLAN.md` — committed, tested, and **never wired in**. No `MCP_MULTI_USER` flag is parsed anywhere, `run_http` passes no `auth`/`token_verifier` to the SDK (`src/mcp_server.py:2568-2572`), there are no login routes, no per-subject session scopes, and no `subject` field in audit records. Every Open Web UI user would execute tools as the **single shared DSM account** from `settings.json`, with **no per-user rights and no attribution** — in the MCP audit trail *and* in DSM's own logs.
-2. **The HTTP endpoint has zero application-level authentication** (README states this plainly, `README.md:306`; SDK verified: auth middleware exists only when `auth`/`token_verifier` are passed, `mcp/server/lowlevel/server.py:782-832`). Anyone who can reach `https://syno-mcp.genci.fr/mcp` — i.e. every LAN/VPN user — gets every tool as the shared account **without ever logging into Open Web UI**. Open Web UI's login and per-connection access grants gate the *UI path*, not the URL.
+2. **The HTTP endpoint has zero application-level authentication** (README states this plainly, `README.md:306`; SDK verified: auth middleware exists only when `auth`/`token_verifier` are passed, `mcp/server/lowlevel/server.py:782-832`). Anyone who can reach `https://syno-mcp.example.com/mcp` — i.e. every LAN/VPN user — gets every tool as the shared account **without ever logging into Open Web UI**. Open Web UI's login and per-connection access grants gate the *UI path*, not the URL.
 3. **The planned compensating control (IP allow-list) is bypassable** by exactly that population: `CallerFilter` trusts `X-Forwarded-For` from *any* loopback/private peer (`src/caller_filter.py:102-104`), and the README's own nginx example *appends* rather than overwrites the header (`README.md:285`), so a spoofed first token survives (`S-04`).
 4. **A zero-confirmation privilege-escalation chain exists in the default tool profile:** `synology_create_user` and `synology_add_user_to_group` are both classified ADDITIVE (`src/tools/users.py`), so neither triggers the MRTR confirmation round-trip — an agent (directly, or driven by prompt-injected NAS content) can silently create a DSM account and add it to `administrators` (`S-05`).
 5. **Live session IDs leak into chat transcripts** through unscrubbed exception paths in the File Station and Download Station domains (`S-03`). Open Web UI persists chat history server-side; with a shared account, one leak compromises the account for everyone.
@@ -99,11 +99,11 @@ Severity is adjudicated for the planned topology (LAN/VPN-only, same-host Open W
 
 **Evidence.** No auth wiring (see S-01); README:306 admits it; SDK verified (`lowlevel/server.py:782-832` builds auth middleware only with `auth`/`token_verifier`). `docker-compose.http.yml` publishes `127.0.0.1:8765` and comments "Keep that reverse proxy adding authentication" — the control lives entirely outside this codebase.
 
-**Impact.** If `syno-mcp.genci.fr` is fronted by a reverse proxy without proxy-level auth (nothing in the plan states otherwise), **every device on the LAN/VPN can call every tool as the shared NAS account without touching Open Web UI**: read/write/delete files, create users, deploy Docker projects, rewrite reverse-proxy config. Open Web UI's `access_grants` are irrelevant to this path.
+**Impact.** If `syno-mcp.example.com` is fronted by a reverse proxy without proxy-level auth (nothing in the plan states otherwise), **every device on the LAN/VPN can call every tool as the shared NAS account without touching Open Web UI**: read/write/delete files, create users, deploy Docker projects, rewrite reverse-proxy config. Open Web UI's `access_grants` are irrelevant to this path.
 
 **Adjudication note.** Reviewer A rated this Medium-conditional; Reviewer B rated it Critical. Adjudicated **Critical for the planned topology** because (a) the hostname is by definition reachable by all VPN users, and (b) the planned in-server compensating control (IP allow-list) is bypassable (S-04). It reduces to Medium/Low only when §6's conditions hold (proxy auth, or `/mcp` never fronted by a human-reachable hostname).
 
-**Remediation.** Best: make Open Web UI reach the server **only** on an unpublished internal URL (loopback/Docker DNS), never proxied under `syno-mcp.genci.fr` for humans; "who may use it" is then decided solely by OWUI access grants + network isolation. If the hostname must front `/mcp`: enforce real authentication at the proxy (mTLS / OAuth2-proxy / DSM access profile) **and** have the proxy overwrite `X-Forwarded-For`. A minimal server-side fix worth requesting upstream: a static per-instance bearer token compared with `hmac.compare_digest`.
+**Remediation.** Best: make Open Web UI reach the server **only** on an unpublished internal URL (loopback/Docker DNS), never proxied under `syno-mcp.example.com` for humans; "who may use it" is then decided solely by OWUI access grants + network isolation. If the hostname must front `/mcp`: enforce real authentication at the proxy (mTLS / OAuth2-proxy / DSM access profile) **and** have the proxy overwrite `X-Forwarded-For`. A minimal server-side fix worth requesting upstream: a static per-instance bearer token compared with `hmac.compare_digest`.
 
 ### S-03 — High · Confirmed · Live SIDs leak into transcripts and audit free-text
 
@@ -122,7 +122,7 @@ Severity is adjudicated for the planned topology (LAN/VPN-only, same-host Open W
 
 **Evidence.** `src/caller_filter.py:102-104`: `_trusted_peer` returns true for any `is_loopback or is_private` peer — which covers RFC1918, CGNAT, Docker networks, i.e. every LAN address, every VPN-assigned address, every co-tenant container. `:159-163` then trusts the **first** `X-Forwarded-For` token from such a peer. The README's own nginx example (`README.md:285`) uses `proxy_add_x_forwarded_for`, which **appends** the real client to any client-supplied header — the spoofed first token survives, the proxy peer is loopback (trusted), and `MCP_HTTP_ALLOWED_CLIENT_IPS` is satisfied by `X-Forwarded-For: 127.0.0.1` from any LAN/VPN client. Exempt routes (`/login`, `/relogin`, `/authorize`, `/health`, `caller_filter.py:61`) are harmless today only because those routes do not exist yet.
 
-**Adjudication note.** Reviewer A downgraded this to Low assuming a first-party-only Docker network; Reviewer B kept High. Adjudicated **High**: while `syno-mcp.genci.fr` is fronted by a proxy, LAN/VPN clients *are* in the trusted-peer class via the proxy, and the default nginx header semantics pass the spoof through. The control is cosmetic unless the proxy unconditionally overwrites XFF.
+**Adjudication note.** Reviewer A downgraded this to Low assuming a first-party-only Docker network; Reviewer B kept High. Adjudicated **High**: while `syno-mcp.example.com` is fronted by a proxy, LAN/VPN clients *are* in the trusted-peer class via the proxy, and the default nginx header semantics pass the spoof through. The control is cosmetic unless the proxy unconditionally overwrites XFF.
 
 **Remediation.** Trust XFF only from an explicitly configured proxy address/CIDR (uvicorn's `forwarded_allow_ips` model), never the whole private space; require the reverse proxy to overwrite `X-Forwarded-For` (`proxy_set_header X-Forwarded-For $remote_addr`); treat network isolation (unpublished ports, dedicated Docker network with first-party containers only) as the real boundary.
 
@@ -145,7 +145,7 @@ ADDITIVE tools do **not** trigger the MRTR confirmation gate (only DESTRUCTIVE d
 
 **Evidence.** `config.py:50` (`VERIFY_SSL` default `"false"`); `env.example` ships `VERIFY_SSL=false`; `mcp_server.py:141-157` suppresses `InsecureRequestWarning` process-wide when off. README:919-923 warns correctly, but the default is the unsafe one.
 
-**Impact.** The `https://syno-mcp.genci.fr` front door does nothing for the MCP↔NAS leg. Any compromised LAN/VPN device can MITM that leg and capture the account password (login POST), SIDs, synotokens, and `did` device tokens — which are long-lived 2FA bypasses persisted to `settings.json` (`config.py:736-794`).
+**Impact.** The `https://syno-mcp.example.com` front door does nothing for the MCP↔NAS leg. Any compromised LAN/VPN device can MITM that leg and capture the account password (login POST), SIDs, synotokens, and `did` device tokens — which are long-lived 2FA bypasses persisted to `settings.json` (`config.py:736-794`).
 
 **Remediation.** `VERIFY_SSL=true` (or per-NAS `verify_ssl`) with the NAS certificate trusted (pin the CA / install DSM's cert), never the plaintext `http://` default form.
 
@@ -255,9 +255,9 @@ ADDITIVE tools do **not** trigger the MRTR confirmation gate (only DESTRUCTIVE d
 | Topic | Reviewer A (Qwen4) | Reviewer B (Flash) | Adjudication |
 |---|---|---|---|
 | Severity of unauthenticated endpoint (S-02) | Medium — conditional; High if conditions unmet | Critical (was High) | **Critical as planned**: hostname reachable by all VPN users + the planned compensating control is bypassable (S-04). Reduction conditions stated in S-02. |
-| Severity of XFF/IP allow-list (S-04) | Low — assumes first-party-only Docker network | High | **High**: while a proxy fronts `syno-mcp.genci.fr`, LAN/VPN clients are in the trusted-peer class, and the README's nginx example passes spoofed first tokens through. A's assumption does not hold for the planned topology. |
+| Severity of XFF/IP allow-list (S-04) | Low — assumes first-party-only Docker network | High | **High**: while a proxy fronts `syno-mcp.example.com`, LAN/VPN clients are in the trusted-peer class, and the README's nginx example passes spoofed first tokens through. A's assumption does not hold for the planned topology. |
 | Cross-user escalation as a standalone finding | folded into Q4-04 | standalone F-19 (High) | **Accepted as part of S-05**: it is the composite (shared session + injectable content + no attribution) that makes S-01 Critical in practice. |
-| Host-header/421 behaviour | "allow-list mandatory, else 421" | adds nginx nuance: default `$proxy_host` sends `127.0.0.1:8765` which *passes*; README's `$host` example requires the allow-list | **Both correct, complementary** — merged into §6 config notes: set `MCP_HTTP_ALLOWED_HOSTS` to exactly what the proxy sends (or use `syno-mcp.genci.fr:*`). |
+| Host-header/421 behaviour | "allow-list mandatory, else 421" | adds nginx nuance: default `$proxy_host` sends `127.0.0.1:8765` which *passes*; README's `$host` example requires the allow-list | **Both correct, complementary** — merged into §6 config notes: set `MCP_HTTP_ALLOWED_HOSTS` to exactly what the proxy sends (or use `syno-mcp.example.com:*`). |
 
 **Baseline-only contributions (found by Reviewer C, not in either model report):** S-17 (false RSA claim), S-18 (trash retention), the `_AUTH_REGISTRY` per-user collision hazard in S-09, `network_mode: host` in the stdio compose (§7 hardening list), and the explicit note that audit `error` free-text bypasses `redact()` (part of S-03).
 
@@ -283,7 +283,7 @@ ADDITIVE tools do **not** trigger the MRTR confirmation gate (only DESTRUCTIVE d
 
 Regardless of Option A or B:
 
-1. **`MCP_HTTP_ALLOWED_HOSTS` is mandatory.** The SDK requires an exact Host match (or `host:*` wildcard) and answers **421** otherwise (`transport_security.py:50-70,113-116`); the server's defaults are loopback-only (`mcp_server.py:2557-2566`). Set it to exactly what the reverse proxy sends as `Host` — if the proxy forwards the public hostname, that is `syno-mcp.genci.fr` (use `syno-mcp.genci.fr:*` if a port may be appended). An absent `Origin` passes; if anything injects one, it must be listed (`https://gencia.genci.fr`) or you get 403.
+1. **`MCP_HTTP_ALLOWED_HOSTS` is mandatory.** The SDK requires an exact Host match (or `host:*` wildcard) and answers **421** otherwise (`transport_security.py:50-70,113-116`); the server's defaults are loopback-only (`mcp_server.py:2557-2566`). Set it to exactly what the reverse proxy sends as `Host` — if the proxy forwards the public hostname, that is `syno-mcp.example.com` (use `syno-mcp.example.com:*` if a port may be appended). An absent `Origin` passes; if anything injects one, it must be listed (`https://owui.example.com`) or you get 403.
 2. **The reverse proxy must overwrite `X-Forwarded-For`** (`proxy_set_header X-Forwarded-For $remote_addr`), never `$proxy_add_x_forwarded_for` (S-04).
 3. **Decide who may reach `/mcp`.** Either the proxy enforces authentication (mTLS / OAuth2-proxy / DSM access profile), or the hostname never fronts `/mcp` and Open Web UI reaches the server only on loopback/Docker-internal URL (preferred — S-02).
 4. **`AUTO_LOGIN=true` + settings.json (0600)** so `synology_login` stays unregistered and no password travels through OWUI chats (S-07).
@@ -347,7 +347,7 @@ Cheap, but structurally violates the requirement: no differential rights, no att
 
 ## 10. Bottom line
 
-For the stated requirement — **multiple humans via Open Web UI at `gencia.genci.fr`, each acting with their own DSM account against `syno-mcp.genci.fr`** — the honest answer today is:
+For the stated requirement — **multiple humans via Open Web UI at `owui.example.com`, each acting with their own DSM account against `syno-mcp.example.com`** — the honest answer today is:
 
 - **Single shared instance: NO.** It cannot deliver per-user rights or attribution (S-01), its endpoint is unauthenticated for every LAN/VPN user (S-02) with a bypassable in-server allow-list (S-04), it leaks live SIDs into persisted chats (S-03), and it carries a zero-confirmation escalation chain (S-05).
 - **One instance per human (Option A): YES, conditionally** — after the S-03 fix, the S-05 `users`-domain withholding, and the §6 checklist (especially proxy XFF overwrite + either proxy auth or an internal-only URL). Accept that OWUI becomes the sole enforcement point.
