@@ -8,7 +8,7 @@ import threading
 import time
 from functools import partial
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from uuid import uuid4
 
 import urllib3
@@ -45,7 +45,6 @@ from paths import (
 )
 from tool_policy import Risk, risk_for
 from tool_safety import fence_content
-from utils.synology_api import scrub_secrets
 from tools import ALL_TOOLS, DOMAINS, LOGIN_TOOL, LOGOUT_TOOL
 from tools._common import ToolSpec
 from trash import (
@@ -57,6 +56,7 @@ from trash import (
 )
 from update import SynologySecurity, SynologyUpdate
 from usermanagement import SynologyUserManager
+from utils.synology_api import scrub_secrets
 
 # DSM's login codes, decoded. One table for both call sites (`_handle_login`
 # and `_login_nas`) so the two cannot drift apart, which they already had.
@@ -174,7 +174,7 @@ class SynologyMCPServer:
         # Multi-user only (wired in phase 5): the subject -> record/scope
         # registry. None in single-user; the scope branch of _dispatch_tool
         # never runs without it.
-        self._registry = None
+        self._registry: Any = None
         # Process-level state, identical for every caller: the name->URL
         # mapping is config-derived, and the lazy-login locks serialise
         # first-use logins per NAS key. Created lazily and only ever touched
@@ -400,6 +400,36 @@ class SynologyMCPServer:
                 nas_name, username, password, entry.get("device_id")
             )
         return scope
+
+    def _auth_resolver_for(self, base_url: str):
+        """Resolver installed into `auth.synology_auth` by the multi-user wiring.
+
+        Session recovery (`SynologyAPIClient._try_relogin`,
+        `SynologyFileStation._relogin_and_refresh`) resolves through
+        `get_auth_for_url`, whose plain registry is keyed by base_url alone —
+        with per-user scopes that could hand back ANOTHER user's auth
+        instance and relogin as them (SECURITY_REVIEW S-09). The resolver
+        reads the CURRENT request's subject (the SDK's auth context, copied
+        into the worker threads `asyncio.to_thread` runs handlers in) and
+        returns only that subject's cached scope's instance for the URL.
+
+        Fail closed everywhere: no subject (a context-less caller) or no
+        built scope (evicted, or never used) => None => no transparent
+        relogin => the session error surfaces to the caller, who retries
+        through their own sign-in. The global `_AUTH_REGISTRY` is never
+        consulted while this resolver is installed.
+        """
+        try:
+            subject = current_subject()
+        except ReauthRequiredError:
+            return None
+        registry = self._registry
+        if registry is None:
+            return None
+        scope = registry.cached_scope(subject)
+        if scope is None:
+            return None
+        return scope.auth_instances.get(base_url.rstrip("/"))
 
     def _create_server(self) -> Server:
         """Create the MCP server with mcp 2.0 constructor-style handlers.

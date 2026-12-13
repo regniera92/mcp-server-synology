@@ -88,14 +88,14 @@ def load_or_create_encryption(state_dir: Path, env_key: str | None = None) -> St
     if key_file.exists():
         return StateEncryption(key_file.read_text().strip())
 
-    key = Fernet.generate_key()
+    generated = Fernet.generate_key()
     try:
         fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         # Another process won the race; use its secret.
         return StateEncryption(key_file.read_text().strip())
     try:
-        os.write(fd, key)
+        os.write(fd, generated)
     finally:
         os.close(fd)
-    return StateEncryption(key)
+    return StateEncryption(generated)

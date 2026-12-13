@@ -6,17 +6,15 @@ itself: the active-scope resolution, the CURRENT_SCOPE contextvar, per-scope
 locks/resync/logout, and `_build_scope_for`'s fail-closed record handling.
 """
 
-import threading
-
 import pytest
 from cryptography.fernet import Fernet
 
+from mcp_server import SynologyMCPServer
 from multiuser.crypto import StateEncryption
 from multiuser.sessions import CURRENT_SCOPE, PendingLogin, SessionScope
 from multiuser.settings import MultiUserSettings
 from multiuser.state import StateStore
 from multiuser.user_sessions import ReauthRequiredError, UserSessionRegistry
-from mcp_server import SynologyMCPServer
 
 
 class FakeAuth:

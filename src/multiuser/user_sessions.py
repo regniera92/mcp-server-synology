@@ -155,6 +155,17 @@ class UserSessionRegistry:
 
     # --- scope cache ---
 
+    def cached_scope(self, subject: str) -> Any:
+        """Return the subject's already-built scope, or None.
+
+        Unlike `scope_for`, this never builds: the session-recovery resolver
+        (SECURITY_REVIEW S-09) must only ever hand back the auth instance of
+        the scope that is actually in use — rebuilding mid-relogin would
+        resync a *new* scope while the running dispatch holds the old one.
+        """
+        with self._lock:
+            return self._scopes.get(subject)
+
     def scope_for(self, subject: str, builder: Callable[[], Any]) -> Any:
         """Return the caller's cached scope, building it through `builder` on first use.
 

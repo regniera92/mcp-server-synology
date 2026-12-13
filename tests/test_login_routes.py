@@ -14,6 +14,8 @@ from urllib.parse import urlencode
 
 import pytest
 from cryptography.fernet import Fernet
+from mcp.server.auth.provider import AuthorizationParams
+from mcp.shared.auth import OAuthClientInformationFull
 from pydantic import AnyUrl
 from starlette.applications import Starlette
 
@@ -24,8 +26,6 @@ from multiuser.oauth_provider import SynologyOAuthProvider
 from multiuser.settings import MultiUserSettings
 from multiuser.state import StateStore
 from multiuser.user_sessions import ReauthRequiredError, UserSessionRegistry
-from mcp.server.auth.provider import AuthorizationParams
-from mcp.shared.auth import OAuthClientInformationFull
 
 SECRET_PASSWORD = "SUP3R-S3CRET-never-leak"
 NAS1 = "http://nas1.test:5000"

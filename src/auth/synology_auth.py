@@ -22,6 +22,39 @@ logger = logging.getLogger(__name__)
 # Without this, the client's SID stays dead until the process restarts.
 _AUTH_REGISTRY: Dict[str, "SynologyAuth"] = {}
 
+# Multi-user resolution hook (SECURITY_REVIEW S-09 forward-looking item).
+# The registry above is keyed by base_url alone: with per-user scopes, two
+# SynologyAuth instances for the SAME NAS both write to it and the last one
+# wins — so user A's session-recovery relogin could re-authenticate with user
+# B's cached credentials. When multi-user wiring installs a resolver, every
+# lookup goes through it instead (it resolves the CURRENT request's subject
+# and returns only that subject's auth instance), and the global registry is
+# never consulted: a resolver that returns None means "no relogin", which
+# fails closed — the session error surfaces to the right user instead of
+# another user's session being refreshed.
+_REGISTRY_RESOLVER: Optional[Callable[[str], Optional["SynologyAuth"]]] = None
+
+
+def set_auth_registry_resolver(resolver: Optional[Callable[[str], Optional["SynologyAuth"]]]) -> None:
+    """Install (or, with None, remove) the multi-user auth resolver.
+
+    Called once by the multi-user wiring at startup; single-user processes
+    never call it and keep the plain registry lookup.
+    """
+    global _REGISTRY_RESOLVER
+    _REGISTRY_RESOLVER = resolver
+
+
+def get_auth_for_url(base_url: str) -> Optional["SynologyAuth"]:
+    """Return the SynologyAuth registered for `base_url`, if any.
+
+    Used by SynologyAPIClient.request() when it needs to recover from a
+    DSM error 119 (SID expired) by silently re-authenticating.
+    """
+    if _REGISTRY_RESOLVER is not None:
+        return _REGISTRY_RESOLVER(base_url.rstrip("/"))
+    return _AUTH_REGISTRY.get(base_url.rstrip("/"))
+
 # Seconds to wait for auth.cgi. Matches the DEFAULT_TIMEOUT the service modules
 # use. Without it these two calls wait forever: a NAS that accepts the TCP
 # connection and then stalls hangs the startup auto-login loop, and hangs
@@ -65,15 +98,6 @@ def _refuse_redirect(response, endpoint: str) -> Dict[str, Any]:
             ),
         },
     }
-
-
-def get_auth_for_url(base_url: str) -> Optional["SynologyAuth"]:
-    """Return the SynologyAuth instance registered for `base_url`, if any.
-
-    Used by SynologyAPIClient.request() when it needs to recover from a
-    DSM error 119 (SID expired) by silently re-authenticating.
-    """
-    return _AUTH_REGISTRY.get(base_url.rstrip("/"))
 
 
 class SynologyAuth:

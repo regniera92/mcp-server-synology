@@ -39,7 +39,7 @@ import asyncio
 import html
 import secrets
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -164,7 +164,6 @@ async def _fleet_login(
     any_ok = False
     otp_needed = False
     for name, result in results:
-        cfg = fleet.get(name) or {}
         if result.get("success"):
             any_ok = True
             data = result.get("data") or {}
@@ -191,7 +190,7 @@ async def _logout_validation_sessions(auths: dict[str, Any], ok_names: set[str])
             continue
         try:
             await asyncio.to_thread(auth.logout)
-        except Exception as exc:
+        except Exception:
             pass  # best effort by design
 
 
@@ -206,8 +205,10 @@ def _merge_per_nas(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     """
     merged: dict[str, Any] = {}
     for name in set(old) | set(new):
-        previous = old.get(name) if isinstance(old.get(name), dict) else {}
-        fresh = new.get(name) if isinstance(new.get(name), dict) else {}
+        raw_previous = old.get(name)
+        raw_fresh = new.get(name)
+        previous: dict[str, Any] = raw_previous if isinstance(raw_previous, dict) else {}
+        fresh: dict[str, Any] = raw_fresh if isinstance(raw_fresh, dict) else {}
         if fresh.get("last_error") is None:
             merged[name] = {
                 "device_id": fresh.get("device_id") or previous.get("device_id"),
