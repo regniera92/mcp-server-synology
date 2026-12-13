@@ -223,12 +223,13 @@ class SynologyMCPServer:
         # documents the split. Only the CI grep depends on the line being
         # emitted at all.
         logger.info(
-            "Tool profile %s: %d tools registered, %d withheld (%d by profile, %d by MCP_DISABLED_TOOL_DOMAINS)",
+            "Tool profile %s: %d tools registered, %d withheld (%d by profile, %d by MCP_DISABLED_TOOL_DOMAINS, %d by multi_user)",
             self.tool_profile,
             len(self._tool_registry),
             self._withheld_tools,
-            self._withheld_tools - self._withheld_by_domain,
+            self._withheld_tools - self._withheld_by_domain - self._withheld_by_multi_user,
             self._withheld_by_domain,
+            self._withheld_by_multi_user,
         )
 
     # ------------------------------------------------------------------
@@ -513,6 +514,7 @@ class SynologyMCPServer:
     tool_profile = "full"
     _withheld_tools = 0
     _withheld_by_domain = 0
+    _withheld_by_multi_user = 0
 
     def _profile_allows(self, spec: ToolSpec) -> bool:
         """Whether the active profile exposes this tool at all.
@@ -577,21 +579,47 @@ class SynologyMCPServer:
 
         A domain named in `MCP_DISABLED_TOOL_DOMAINS` is withheld before the
         profile filter runs, so it is absent from tools/list and uncallable.
+        Multi-user mode withholds its own set on top (see
+        `_multi_user_withheld_names`): the login/logout pair and the `users`
+        domain. The two filters compose: a tool must pass both.
         """
         withheld = self._disabled_tool_names()
+        multi_user_withheld = self._multi_user_withheld_names()
         for spec in ALL_TOOLS:
-            if spec.name in withheld:
+            if spec.name in withheld or spec.name in multi_user_withheld:
                 self._withheld_tools += 1
-                self._withheld_by_domain += 1
+                if spec.name in withheld:
+                    self._withheld_by_domain += 1
+                else:
+                    self._withheld_by_multi_user += 1
                 continue
             self._register_tool(spec)
         if not config.auto_login or not config.has_synology_credentials():
             for spec in (LOGIN_TOOL, LOGOUT_TOOL):
-                if spec.name in withheld:
+                if spec.name in withheld or spec.name in multi_user_withheld:
                     self._withheld_tools += 1
-                    self._withheld_by_domain += 1
+                    if spec.name in withheld:
+                        self._withheld_by_domain += 1
+                    else:
+                        self._withheld_by_multi_user += 1
                     continue
                 self._register_tool(spec)
+
+    def _multi_user_withheld_names(self) -> set:
+        """Tools structurally withheld in multi-user mode (MULTI_USER_PLAN D1/D3).
+
+        - `synology_login`/`synology_logout`: authentication IS the browser
+          flow; a password in a tool argument is exactly what this mode
+          removes (and an MCP client persists chat history server-side).
+        - the `users` domain: `synology_create_user`/`synology_set_user` take
+          passwords as tool arguments, so the domain goes entirely — no
+          password can travel through chat in multi-user.
+        """
+        if not getattr(config, "multi_user", False):
+            return set()
+        names = {spec.name for spec in DOMAINS.get("users", ())}
+        names.update({LOGIN_TOOL.name, LOGOUT_TOOL.name})
+        return names
 
     def _disabled_tool_names(self) -> set:
         """Names held by a disabled domain.
@@ -898,6 +926,13 @@ class SynologyMCPServer:
         """Automatically login to all configured NAS units."""
         logger.debug(f"Config: {config}")
 
+        if getattr(config, "multi_user", False):
+            # D1: no shared session is ever opened in multi-user; every caller
+            # logs in as themselves on their first tool call.
+            logger.info(
+                "Multi-user mode: no shared session — each caller signs in with their own DSM account"
+            )
+            return
         if not config.auto_login:
             logger.info("Auto-login disabled")
             return
@@ -1037,6 +1072,25 @@ class SynologyMCPServer:
 
     def _confirmation_target(self, name: str, arguments: dict) -> str:
         """Resolve the approved NAS without logging in or mutating sessions."""
+        if getattr(config, "multi_user", False):
+            # D4: configured fleet members only. A caller-supplied URL is
+            # never an approval target, and the no-argument fallback is the
+            # caller's own first connected session — never a shared one.
+            nas_name = arguments.get("nas_name")
+            target = None
+            if nas_name:
+                cfg = config.nas_configs.get(nas_name)
+                target = cfg["base_url"].rstrip("/") if cfg else None
+            elif arguments.get("base_url"):
+                matched = self._nas_name_for_url(arguments["base_url"])
+                target = config.nas_configs[matched]["base_url"].rstrip("/") if matched else None
+            else:
+                target = next(iter(self._active_scope().sessions), None)
+            if not isinstance(target, str):
+                raise self._confirmation_error(
+                    name, "Specify a configured nas_name or base_url before approval."
+                )
+            return target
         nas_name = arguments.get("nas_name")
         if nas_name:
             target = getattr(self, "nas_name_map", {}).get(nas_name)
@@ -1063,11 +1117,16 @@ class SynologyMCPServer:
         ctx: Optional[ServerRequestContext],
         params: Optional[CallToolRequestParams],
         target: str,
+        subject: str = "",
     ) -> str | types.InputRequiredResult:
         """Return how the call was confirmed, or an input-required result.
 
         Only a signed round-trip state and an affirmative form response permit
         execution. Clients without form elicitation fail closed.
+
+        `subject` is part of the signed state (confirm v3, MULTI_USER_PLAN
+        D7): a `requestState` issued for one user cannot be replayed by
+        another, even against the same tool and arguments.
         """
         if "confirm_token" in arguments:
             raise self._confirmation_error(name, "confirm_token is no longer supported.")
@@ -1079,7 +1138,7 @@ class SynologyMCPServer:
         state = getattr(params, "request_state", None) if params is not None else None
         if responses is not None and state:
             try:
-                self.confirm.consume(self.confirm.decode_state(state), name, binding)
+                self.confirm.consume(self.confirm.decode_state(state), name, binding, subject)
             except ConfirmationError as exc:
                 raise ToolFailureError(
                     {
@@ -1105,7 +1164,7 @@ class SynologyMCPServer:
             return "round-trip"
 
         if config.confirm_mode == "mrtr" and self._supports_confirmation_round_trip(ctx):
-            state = self.confirm.encode_state(self.confirm.issue(name, binding))
+            state = self.confirm.encode_state(self.confirm.issue(name, binding, subject))
             return types.InputRequiredResult(
                 result_type="input_required",
                 input_requests={
@@ -1164,10 +1223,12 @@ class SynologyMCPServer:
             return await self._dispatch_in_scope(name, arguments, ctx, params)
 
         subject = current_subject()  # raises ReauthRequiredError: fail closed
-        scope = self._registry.scope_for(subject, self._build_scope_for)
+        # scope_for calls the builder with NO arguments (it holds the registry
+        # lock while it runs) — bind the subject in a closure.
+        scope = self._registry.scope_for(subject, lambda: self._build_scope_for(subject))
         token = CURRENT_SCOPE.set(scope)
         try:
-            return await self._dispatch_in_scope(name, arguments, ctx, params)
+            return await self._dispatch_in_scope(name, arguments, ctx, params, subject=subject)
         finally:
             CURRENT_SCOPE.reset(token)
 
@@ -1177,13 +1238,21 @@ class SynologyMCPServer:
         arguments: dict,
         ctx: Optional[ServerRequestContext] = None,
         params: Optional[CallToolRequestParams] = None,
+        subject: Optional[str] = None,
     ) -> list[types.TextContent] | types.InputRequiredResult:
-        """Dispatch a tool call, raising on failure (caller handles isError)."""
+        """Dispatch a tool call, raising on failure (caller handles isError).
+
+        `subject` is the multi-user caller the call executes for (D7): it is
+        attached to every audit record — including the fail-closed
+        `tool_intent` marker — and binds the confirmation round-trip, so one
+        user cannot ride another's approval. Single-user passes None and no
+        subject key appears in the trail.
+        """
         logger.debug(f"Executing tool: {name}")
         try:
             tool, handler = self._tool_registry[name]
         except KeyError:
-            self._record_audit(name, arguments, "unknown_tool", Risk.DESTRUCTIVE, None)
+            self._record_audit(name, arguments, "unknown_tool", Risk.DESTRUCTIVE, None, subject=subject)
             raise ValueError(f"Unknown tool: {name}")
         if name in self._STRICT_ARG_TOOLS:
             refusal = self._reject_undeclared_arguments(name, arguments)
@@ -1192,6 +1261,7 @@ class SynologyMCPServer:
                     name, arguments, "rejected_unknown_argument",
                     risk_for(tool.annotations, name), None,
                     error=refusal.get("error", {}).get("message", ""),
+                    subject=subject,
                 )
                 raise ToolFailureError(refusal)
 
@@ -1200,7 +1270,7 @@ class SynologyMCPServer:
             # An additive tool can escalate per call (overwrite=true). The
             # profile promises no destructive operations, so refuse before any
             # confirmation instead of letting an approved call through.
-            self._record_audit(name, arguments, "rejected_by_profile", risk, None)
+            self._record_audit(name, arguments, "rejected_by_profile", risk, None, subject=subject)
             raise tool_failure(
                 "destructive_call_refused_by_profile",
                 f"'{name}' with these arguments is destructive, which tool profile "
@@ -1211,7 +1281,7 @@ class SynologyMCPServer:
         if risk is Risk.DESTRUCTIVE:
             try:
                 target = self._confirmation_target(name, arguments)
-                decision = await self._confirm_destructive(name, arguments, ctx, params, target)
+                decision = await self._confirm_destructive(name, arguments, ctx, params, target, subject or "")
             except ToolFailureError as exc:
                 # A refused confirmation is as interesting as an executed call:
                 # the trail must show that someone was asked and said no, or
@@ -1222,12 +1292,14 @@ class SynologyMCPServer:
                         name, arguments, code, risk, None,
                         error=exc.payload.get("error", {}).get("message", ""),
                         extra={"confirmation": code},
+                        subject=subject,
                     )
                 raise
             if isinstance(decision, types.InputRequiredResult):
                 self._record_audit(
                     name, arguments, "confirmation_requested", risk, None,
                     extra={"confirmation": "round-trip"},
+                    subject=subject,
                 )
                 return decision
             confirmation = decision
@@ -1248,6 +1320,7 @@ class SynologyMCPServer:
                     event="tool_intent",
                     extra={"confirmation": confirmation, "resolved_nas": target},
                     required=True,
+                    subject=subject,
                 )
             except AuditUnavailableError as exc:
                 raise tool_failure(
@@ -1273,6 +1346,7 @@ class SynologyMCPServer:
                 # `_sid=`-bearing URL here).
                 error=f"{type(exc).__name__}: {scrub_secrets(exc)}",
                 extra={"confirmation": confirmation},
+                subject=subject,
             )
             raise
         failure = self._returned_failure(result)
@@ -1280,6 +1354,7 @@ class SynologyMCPServer:
             name, arguments, "error" if failure is not None else "ok", risk, started,
             error=json.dumps(redact(failure.get("error", failure))) if failure is not None else "",
             extra={"confirmation": confirmation},
+            subject=subject,
         )
         return result
 
@@ -1306,6 +1381,7 @@ class SynologyMCPServer:
         *,
         error: str = "",
         extra: Optional[dict] = None,
+        subject: Optional[str] = None,
     ) -> None:
         """Append one audit line. Never raises: see `AuditLog.record`.
 
@@ -1328,6 +1404,7 @@ class SynologyMCPServer:
             risk=risk.value,
             error=error,
             extra=extra,
+            subject=subject,
         )
 
     def _service_instance_dicts(self):
@@ -1346,7 +1423,15 @@ class SynologyMCPServer:
           - base_url: a full URL like http://10.0.0.51:5000
           - nas_name: a key from settings.json like 'nas1', 'nas2'
         Falls back to the first connected NAS if neither is provided.
+
+        Multi-user mode takes a separate path (D4): only configured fleet
+        members resolve, the caller's own scope supplies the session, and an
+        arbitrary `base_url` is refused as `unknown_nas` — the server holds no
+        credentials for URLs it was not configured with, and must never dial
+        one on a caller's behalf.
         """
+        if getattr(config, "multi_user", False):
+            return self._get_base_url_multi_user(arguments, allow_login=allow_login)
         # Try nas_name first
         nas_name = arguments.get("nas_name")
         if nas_name:
@@ -1410,6 +1495,153 @@ class SynologyMCPServer:
 
         raise Exception("No nas_name or base_url provided and no active sessions.")
 
+    def _nas_name_for_url(self, base_url: str) -> Optional[str]:
+        """The configured fleet name whose base_url matches, or None (D4).
+
+        Compared through the same normalization `_normalize_base_url` gives
+        URL identity: case, default ports and trailing slashes are equal; the
+        path is not.
+        """
+        target = config._normalize_base_url(str(base_url).strip().rstrip("/"))
+        for name, cfg in config.nas_configs.items():
+            configured = cfg.get("base_url")
+            if configured and config._normalize_base_url(configured) == target:
+                return name
+        return None
+
+    def _get_base_url_multi_user(self, arguments: dict, *, allow_login: bool = True) -> str:
+        """Resolve the target NAS for one caller in multi-user mode (D4).
+
+        `nas_name` must name a configured NAS; `base_url` must match one
+        (normalized); the no-argument fallback is the caller's own first
+        connected session, else the first fleet NAS that has not refused their
+        account. Everything runs against the caller's scope — never a shared
+        session, never an arbitrary URL.
+        """
+        scope = self._active_scope()
+        nas_name = arguments.get("nas_name")
+        base_url = arguments.get("base_url")
+
+        if nas_name:
+            cfg = config.nas_configs.get(nas_name)
+            if cfg is None:
+                raise tool_failure(
+                    "unknown_nas",
+                    f"NAS '{nas_name}' is not configured. Available: {list(config.nas_configs.keys())}",
+                )
+            name = nas_name
+            target = cfg["base_url"].rstrip("/")
+        elif base_url:
+            name = self._nas_name_for_url(base_url)
+            if name is None:
+                raise tool_failure(
+                    "unknown_nas",
+                    f"base_url '{base_url}' does not match any configured NAS. "
+                    "The server holds no credentials for arbitrary URLs; use a "
+                    "nas_name from synology_list_nas.",
+                )
+            target = config.nas_configs[name]["base_url"].rstrip("/")
+        else:
+            if scope.sessions:
+                return next(iter(scope.sessions))
+            for candidate, cfg in config.nas_configs.items():
+                if candidate not in scope.nas_errors:
+                    name, target = candidate, cfg["base_url"].rstrip("/")
+                    break
+            else:
+                refused = "; ".join(f"{k}: {v}" for k, v in scope.nas_errors.items())
+                raise tool_failure(
+                    "no_nas_available",
+                    "No configured NAS is usable for this account"
+                    + (f" ({refused})" if refused else "")
+                    + ". Sign in again at the relogin page to retry.",
+                )
+
+        if name in scope.nas_errors and target not in scope.sessions:
+            raise tool_failure(
+                "nas_unavailable",
+                f"NAS '{name}' refused this account ({scope.nas_errors[name]}). "
+                "Sign in again to retry.",
+            )
+        if target in scope.sessions:
+            return target
+        if not allow_login:
+            raise Exception(f"No active session for {target}. Please login first.")
+        return self._login_scope_nas(name, target)
+
+    def _login_scope_nas(self, nas_name: str, base_url: str) -> str:
+        """Lazily log the CALLER's own account into one fleet NAS.
+
+        The multi-user counterpart of `_login_nas`'s configured-NAS branch:
+        credentials come from the scope's `PendingLogin` (the encrypted
+        record), the trusted-device token from the subject's stored `did`, and
+        the outcome is written back through the registry — a refreshed `did`
+        via `save_device_id`, a refusal via `record_nas_error` — never through
+        the settings.json path (D5). Serialized per NAS under the scope's
+        lock, like the single-user path, so concurrent first calls open one
+        session instead of stranding SIDs.
+        """
+        scope = self._active_scope()
+        with scope.session_lock(base_url):
+            if base_url in scope.sessions:
+                return base_url
+            pending = scope.pending_logins.get(base_url)
+            if pending is None or pending.password is None:
+                # The scope carries no usable password for this NAS (the
+                # record was stored with store_passwords off, or the NAS
+                # refused the account): only a browser relogin can fix it —
+                # never guess, never fall back to a shared session.
+                if self._registry is not None:
+                    raise ReauthRequiredError(
+                        self._registry.relogin_message(
+                            f"NAS '{nas_name}' has no usable credentials for this account."
+                        )
+                    )
+                raise tool_failure(
+                    "nas_unavailable",
+                    f"NAS '{nas_name}' is not usable for this account. Sign in again to retry.",
+                )
+            auth = scope.auth_instances.get(base_url)
+            if auth is None:
+                auth = SynologyAuth(base_url, verify_ssl=config.verify_ssl_for(base_url))
+                auth.on_relogin = scope.resync
+                scope.auth_instances[base_url] = auth
+            result = auth.login(pending.username, pending.password, device_id=pending.device_id)
+            if not result.get("success"):
+                code = (result.get("error") or {}).get("code", "unknown")
+                if str(code) == "403" and self._registry is not None:
+                    # 2FA required and the stored device token is not trusted
+                    # (or never existed): only the browser relogin can collect
+                    # a fresh OTP/did — never a chat.
+                    raise ReauthRequiredError(
+                        self._registry.relogin_message(
+                            f"NAS '{nas_name}' requires a new one-time code (DSM error 403)."
+                        )
+                    )
+                if self._registry is not None:
+                    self._registry.record_nas_error(
+                        pending.username.lower(), nas_name, f"DSM error code {code}"
+                    )
+                scope.nas_errors[nas_name] = f"DSM error code {code}"
+                raise tool_failure(
+                    "nas_login_failed",
+                    f"Login to NAS '{nas_name}' failed: DSM error code {code}.",
+                )
+            data = result["data"]
+            scope.sessions[base_url] = data["sid"]
+            syno_token = data.get("synotoken")
+            if syno_token:
+                scope.syno_tokens[base_url] = syno_token
+            else:
+                scope.syno_tokens.pop(base_url, None)
+            did = data.get("device_id") or data.get("did")
+            if did and self._registry is not None:
+                self._registry.save_device_id(pending.username.lower(), nas_name, did)
+            for inst in scope.service_instance_dicts():
+                inst.pop(base_url, None)
+            logger.info(f"{nas_name}: session established ({base_url})")
+            return base_url
+
     def _validate_url(self, url: str) -> bool:
         """Validate URL format and scheme.
 
@@ -1441,6 +1673,15 @@ class SynologyMCPServer:
 
     async def _handle_login(self, arguments: dict) -> list[types.TextContent]:
         """Handle Synology login."""
+        if getattr(config, "multi_user", False):
+            # D1: auth IS the browser flow in multi-user; the tool is
+            # unregistered, and this guard covers __new__-style construction
+            # and future refactors.
+            raise tool_failure(
+                "not_available",
+                "Authentication happens through the browser sign-in in multi-user mode; "
+                "the login tool is single-user only.",
+            )
         base_url = arguments["base_url"].rstrip("/")
         username = arguments["username"]
         password = arguments["password"]
@@ -1540,6 +1781,12 @@ class SynologyMCPServer:
 
     async def _handle_logout(self, arguments: dict) -> list[types.TextContent]:
         """Handle Synology logout."""
+        if getattr(config, "multi_user", False):
+            raise tool_failure(
+                "not_available",
+                "Sessions end with the OAuth sign-in in multi-user mode; "
+                "the logout tool is single-user only.",
+            )
         # Never log in just to log out: that would create a DSM session purely
         # to tear it down, and can trip OTP failures, lockout counters and
         # login audit events on a NAS the user never meant to touch.
@@ -2746,6 +2993,119 @@ class SynologyMCPServer:
                 ),
             )
 
+    def _multi_user_http_stack(self):
+        """Build the OAuth-protected app for multi-user mode (phase 5).
+
+        Wires the phase 1-3 pieces into the SDK's auth stack and returns
+        `(app, shutdown)`:
+
+        * `AuthSettings` with `validate_token_resource=True` (SECURITY_REVIEW
+          §8: a token minted for another server must not pass), DCR enabled
+          for Open Web UI, and revocation enabled so `/revoke` reaches the
+          registry's `forget` (full logout: records, scopes, DSM sessions).
+        * `ProviderTokenVerifier` over the provider — the SDK guards `/mcp`
+          with it; the login/relogin/health routes stay public (the SDK's
+          bearer backend passes requests through without a bearer header).
+        * DNS-rebinding defaults derived from `MCP_PUBLIC_URL` instead of
+          loopback (env overrides still win).
+        * The session-recovery resolver installed (S-09): relogins resolve
+          through the caller's subject, never the global base_url registry.
+
+        `shutdown` logs every live scope's DSM sessions out best-effort and
+        closes the state store.
+        """
+        import os
+        from urllib.parse import urlsplit
+
+        from mcp.server.auth.provider import ProviderTokenVerifier
+        from mcp.server.auth.settings import (
+            AuthSettings,
+            ClientRegistrationOptions,
+            RevocationOptions,
+        )
+        from mcp.server.transport_security import TransportSecuritySettings
+        from pydantic import AnyHttpUrl
+
+        from auth.synology_auth import set_auth_registry_resolver
+        from multiuser.crypto import load_or_create_encryption
+        from multiuser.login_routes import build_login_routes
+        from multiuser.oauth_provider import SynologyOAuthProvider
+        from multiuser.settings import MultiUserSettings
+        from multiuser.state import StateStore
+        from multiuser.user_sessions import UserSessionRegistry
+
+        mus = MultiUserSettings(
+            public_url=config.public_url,
+            access_token_ttl=config.access_token_ttl,
+            refresh_token_ttl=config.refresh_token_ttl,
+            store_passwords=config.store_passwords,
+        )
+        if mus.store_passwords and not (os.getenv("MCP_STATE_KEY") or os.getenv("SYNOLOGY_STATE_KEY")):
+            # SECURITY_REVIEW S-09: with a generated key the passwords are
+            # encrypted under a secret stored beside the ciphertext. Say so
+            # loudly at every start this combination is in effect.
+            logger.warning(
+                "MCP_STORE_PASSWORDS is on but no MCP_STATE_KEY is set: user passwords are "
+                "encrypted under a generated key stored beside the ciphertext in %s. Supply "
+                "MCP_STATE_KEY from a secret manager, or turn the option off.",
+                config.state_dir,
+            )
+
+        state_dir = Path(config.state_dir)
+        encryption = load_or_create_encryption(state_dir)
+        state = StateStore(state_dir / "state.db", encryption)
+        registry = UserSessionRegistry(mus, state)
+        provider = SynologyOAuthProvider(mus, state, registry)
+        self._registry = registry
+        self._oauth_provider = provider
+        set_auth_registry_resolver(self._auth_resolver_for)
+
+        parts = urlsplit(config.public_url)
+        hostname = parts.hostname or ""
+        allowed_hosts = config.http_allowed_hosts or [hostname, f"{hostname}:*"]
+        allowed_origins = config.http_allowed_origins or [f"{parts.scheme}://{parts.netloc}"]
+        transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
+        )
+        auth_settings = AuthSettings(
+            issuer_url=AnyHttpUrl(config.public_url),
+            resource_server_url=AnyHttpUrl(f"{config.public_url}{config.http_path}"),
+            client_registration_options=ClientRegistrationOptions(enabled=True),
+            revocation_options=RevocationOptions(enabled=True),
+            validate_token_resource=True,
+        )
+
+        app = self.server.streamable_http_app(
+            streamable_http_path=config.http_path,
+            host=config.http_host,
+            transport_security=transport_security,
+            auth=auth_settings,
+            token_verifier=ProviderTokenVerifier(provider),
+            auth_server_provider=provider,
+            custom_starlette_routes=build_login_routes(provider, registry, mus, config.nas_configs),
+        )
+        logger.info(
+            "Multi-user mode: issuer %s, resource %s%s, state dir %s, store_passwords=%s, "
+            "allowed hosts %s",
+            config.public_url,
+            config.public_url,
+            config.http_path,
+            config.state_dir,
+            mus.store_passwords,
+            ", ".join(allowed_hosts),
+        )
+
+        def shutdown():
+            try:
+                registry.shutdown()
+            finally:
+                set_auth_registry_resolver(None)
+                state.close()
+
+        return app, shutdown
+
     async def run_http(self):
         """Run the MCP server over Streamable HTTP (MCP 2.0 native).
 
@@ -2755,17 +3115,30 @@ class SynologyMCPServer:
         """
         # Validate configuration first
         config_errors = config.validate_config()
-        if config_errors and config.auto_login:
+        if config.multi_user:
+            # Multi-user refuses to start on ANY configuration error (the
+            # refusal matrix in SynologyConfig.validate_multi_user): auto_login
+            # is irrelevant in this mode, so the single-user
+            # `and config.auto_login` condition must not gate these.
+            if config_errors:
+                error_msg = f"Multi-user configuration errors: {', '.join(config_errors)}"
+                logger.error(error_msg)
+                raise Exception(f"Invalid configuration - stopping server. {error_msg}")
+        elif config_errors and config.auto_login:
             error_msg = f"Configuration errors: {', '.join(config_errors)}"
             logger.error(error_msg)
             raise Exception(f"Invalid configuration - stopping server. {error_msg}")
         elif config.debug:
             logger.debug(f"Configuration loaded: {config}")
 
-        # Attempt auto-login if configured (this will raise exception on failure and stop server)
-        logger.info("Attempting auto-login...")
-        await self._auto_login_if_configured()
+        # Attempt auto-login if configured (this will raise exception on failure and stop server).
+        # Multi-user never opens a shared session (D1): every caller logs in
+        # as themselves, lazily, on their first tool call.
+        if not config.multi_user:
+            logger.info("Attempting auto-login...")
+            await self._auto_login_if_configured()
 
+        shutdown = None
         try:
             import uvicorn
             from mcp.server.transport_security import TransportSecuritySettings
@@ -2781,25 +3154,31 @@ class SynologyMCPServer:
             port = config.http_port
             transport_security = None
 
-            # Build allowlist from env if set, otherwise default to loopback
-            # host:port. Each side falls back independently so partial env var
-            # config behaves symmetrically.
-            loopback_default_hosts = [f"127.0.0.1:{port}", f"localhost:{port}"]
-            loopback_default_origins = [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
-            allowed_hosts = config.http_allowed_hosts or loopback_default_hosts
-            allowed_origins = config.http_allowed_origins or loopback_default_origins
-            if allowed_hosts or allowed_origins:
-                transport_security = TransportSecuritySettings(
-                    enable_dns_rebinding_protection=True,
-                    allowed_hosts=allowed_hosts,
-                    allowed_origins=allowed_origins,
-                )
+            if config.multi_user:
+                # OAuth 2.1 mode: the SDK's identity gate (bearer verification
+                # on /mcp, public login pages) plus the network gate below.
+                # Transport-security defaults derive from MCP_PUBLIC_URL.
+                app, shutdown = self._multi_user_http_stack()
+            else:
+                # Build allowlist from env if set, otherwise default to loopback
+                # host:port. Each side falls back independently so partial env var
+                # config behaves symmetrically.
+                loopback_default_hosts = [f"127.0.0.1:{port}", f"localhost:{port}"]
+                loopback_default_origins = [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
+                allowed_hosts = config.http_allowed_hosts or loopback_default_hosts
+                allowed_origins = config.http_allowed_origins or loopback_default_origins
+                if allowed_hosts or allowed_origins:
+                    transport_security = TransportSecuritySettings(
+                        enable_dns_rebinding_protection=True,
+                        allowed_hosts=allowed_hosts,
+                        allowed_origins=allowed_origins,
+                    )
 
-            app = self.server.streamable_http_app(
-                streamable_http_path=config.http_path,
-                host=host,
-                transport_security=transport_security,
-            )
+                app = self.server.streamable_http_app(
+                    streamable_http_path=config.http_path,
+                    host=host,
+                    transport_security=transport_security,
+                )
             if config.http_allowed_client_ips:
                 # Pin the callers of this endpoint by source address. Wraps the
                 # whole app, so /mcp, the OAuth routes and the login pages are
@@ -2838,6 +3217,10 @@ class SynologyMCPServer:
                 logger.debug("Traceback:", exc_info=True)
             raise
         finally:
+            if shutdown is not None:
+                # Multi-user: best-effort logout of every live scope's DSM
+                # sessions, then close the encrypted state store.
+                shutdown()
             # Always attempt session cleanup on shutdown
             if self.sessions:
                 logger.info("Cleaning up active sessions...")
@@ -2854,12 +3237,24 @@ class SynologyMCPServer:
 
     async def run(self):
         """Run the MCP server over the configured transport."""
+        if getattr(config, "multi_user", False) and not config.http_enabled:
+            # Loud failure (SECURITY_REVIEW S-01): the mode flag must never be
+            # silently ignored — a stdio "multi-user" server would be one
+            # shared session with no attribution, pretending to be the real thing.
+            raise Exception(
+                "MCP_MULTI_USER requires MCP_HTTP=true: multi-user mode is HTTP-only "
+                "(stdio serves one shared session and cannot attribute callers)."
+            )
         if config.http_enabled:
             return await self.run_http()
         return await self.run_stdio()
 
     async def run_stdio(self):
         """Run the MCP server over stdio (default)."""
+        if getattr(config, "multi_user", False):
+            raise Exception(
+                "MCP_MULTI_USER is incompatible with stdio: multi-user mode is HTTP-only."
+            )
         # Validate configuration first
         config_errors = config.validate_config()
         if config_errors and config.auto_login:
@@ -2952,6 +3347,14 @@ def cli():
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     logger = logging.getLogger("synology-mcp")
+
+    if getattr(config, "multi_user", False) and config.xiaozhi_enabled:
+        logger.error(
+            "MCP_MULTI_USER is incompatible with the Xiaozhi bridge: the bridge "
+            "multiplexes one shared session with no request subject to attribute "
+            "calls to. Refusing to start; disable one of the two."
+        )
+        return 1
 
     if config.xiaozhi_enabled:
         logger.info("Starting Synology MCP Server with Xiaozhi Bridge")

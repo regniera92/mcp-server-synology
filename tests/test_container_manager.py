@@ -973,6 +973,10 @@ async def test_legacy_single_nas_auto_login_registers_default_name():
         patch("mcp_server.config") as fake_config,
     ):
         fake_config.auto_login = True
+        # The whole config is a MagicMock here, so every attribute auto-exists
+        # as a truthy Mock; the mode flags the auto-login guard reads must be
+        # pinned explicitly or the guard trips on the mock.
+        fake_config.multi_user = False
         fake_config.has_synology_credentials.return_value = True
         fake_config.get_nas_names.return_value = []
         fake_config.get_synology_config.return_value = {

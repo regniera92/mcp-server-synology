@@ -77,6 +77,13 @@ if __name__ == "__main__":
 
     enable_xiaozhi = config.xiaozhi_enabled
 
+    if enable_xiaozhi and getattr(config, "multi_user", False):
+        logger.error(
+            "MCP_MULTI_USER is incompatible with the Xiaozhi bridge (no request "
+            "subject to attribute calls to). Refusing to start; disable one of the two."
+        )
+        sys.exit(1)
+
     if enable_xiaozhi:
         logger.info("Starting Synology MCP Server with Xiaozhi Bridge")
         logger.info("Supports BOTH Xiaozhi and Claude/Cursor simultaneously")

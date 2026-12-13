@@ -98,6 +98,27 @@ class SynologyConfig:
         ]
         parse_allowed_networks(self.http_trusted_proxies)
 
+        # Multi-user mode (OAuth 2.1, MULTI_USER_PLAN). Single-user stays the
+        # default and must behave byte-identically; turning the mode on is
+        # validated at startup (validate_multi_user), not here: HTTP transport
+        # required, public URL required, fleet required.
+        self.multi_user = os.getenv("MCP_MULTI_USER", "false").lower() == "true"
+        self.public_url = os.getenv("MCP_PUBLIC_URL", "").rstrip("/")
+        default_state_dir = (
+            Path(os.getenv("XDG_STATE_HOME", str(Path.home() / ".local" / "state")))
+            / "synology-mcp"
+        )
+        self.state_dir = Path(os.getenv("MCP_STATE_DIR", str(default_state_dir)))
+        # SECURITY_REVIEW S-09 amends plan D5/§12.1: passwords at rest default
+        # to OFF. The encryption key lives beside the ciphertext unless
+        # MCP_STATE_KEY supplies it from outside, so storing user passwords
+        # under a generated key protects against disk leaks but not against
+        # readers of the state directory. Opt in explicitly (and supply
+        # MCP_STATE_KEY) to keep silent re-auth after a restart.
+        self.store_passwords = os.getenv("MCP_STORE_PASSWORDS", "false").lower() == "true"
+        self.access_token_ttl = int(os.getenv("MCP_ACCESS_TOKEN_TTL", "3600"))
+        self.refresh_token_ttl = int(os.getenv("MCP_REFRESH_TOKEN_TTL", str(30 * 24 * 3600)))
+
         # Legacy single-NAS env vars (still supported as fallback)
         self.synology_url = os.getenv("SYNOLOGY_URL")
         self.synology_username = os.getenv("SYNOLOGY_USERNAME")
@@ -488,6 +509,22 @@ class SynologyConfig:
                         self.trash_mode = str(trash_section["mode"]).lower()
                     if "dir" in trash_section:
                         self.trash_dir = trash_section["dir"]
+                    # Multi-user mode (MULTI_USER_PLAN §7). Parsed before the
+                    # NAS loop below, which relaxes the credential
+                    # requirement when the mode is on — via env OR settings.
+                    multi_user_section = server_section.get("multi_user", {})
+                    if "enabled" in multi_user_section:
+                        self.multi_user = bool(multi_user_section["enabled"])
+                    if "public_url" in multi_user_section:
+                        self.public_url = str(multi_user_section["public_url"]).rstrip("/")
+                    if "state_dir" in multi_user_section:
+                        self.state_dir = Path(str(multi_user_section["state_dir"]))
+                    if "store_passwords" in multi_user_section:
+                        self.store_passwords = bool(multi_user_section["store_passwords"])
+                    if "access_token_ttl" in multi_user_section:
+                        self.access_token_ttl = int(multi_user_section["access_token_ttl"])
+                    if "refresh_token_ttl" in multi_user_section:
+                        self.refresh_token_ttl = int(multi_user_section["refresh_token_ttl"])
 
                 # Load Synology NAS credentials
                 synology_section = data.get("synology", {})
@@ -541,44 +578,64 @@ class SynologyConfig:
                             f"Missing 'host' (or 'url') for NAS '{nas_name}' in {SETTINGS_FILE}"
                         )
                         continue
-                    if not username:
-                        logger.warning(
-                            f"Missing 'username' for NAS '{nas_name}' in {SETTINGS_FILE}"
-                        )
-                        continue
-                    if password_env is not None:
-                        if not isinstance(password_env, str) or not password_env:
-                            # An empty string is not a variable name; say so
-                            # rather than warning about the variable ''.
+                    if self.multi_user:
+                        # D1/D2: the fleet carries no credentials — accounts
+                        # come from the browser sign-in and are stored
+                        # encrypted per subject. Any password material in the
+                        # entry is ignored (loudly), and a username is not
+                        # required: the subject is whoever signs in.
+                        for ignored_key in ("password", "password_env", "otp_code", "device_id"):
+                            if nas_info.get(ignored_key) not in (None, ""):
+                                logger.warning(
+                                    "Multi-user mode ignores '%s' for NAS '%s' in %s; "
+                                    "accounts come from the browser sign-in",
+                                    ignored_key,
+                                    nas_name,
+                                    SETTINGS_FILE,
+                                )
+                        password = None
+                        password_env = None
+                        otp_code = None
+                        device_id = None
+                    else:
+                        if not username:
                             logger.warning(
-                                f"Invalid 'password_env' for NAS '{nas_name}' - expected "
-                                f"a non-empty string naming an environment variable, "
-                                f"got {password_env!r}"
+                                f"Missing 'username' for NAS '{nas_name}' in {SETTINGS_FILE}"
                             )
                             continue
-                        # Key presence decides, not truthiness: the README says
-                        # an entry setting both is skipped, and an empty
-                        # plaintext password is still "both set".
-                        if "password" in nas_info:
-                            logger.warning(
-                                f"NAS '{nas_name}' sets both 'password' and 'password_env' "
-                                f"in {SETTINGS_FILE}; set only one"
-                            )
-                            continue
-                        password = os.environ.get(password_env, "")
+                        if password_env is not None:
+                            if not isinstance(password_env, str) or not password_env:
+                                # An empty string is not a variable name; say so
+                                # rather than warning about the variable ''.
+                                logger.warning(
+                                    f"Invalid 'password_env' for NAS '{nas_name}' - expected "
+                                    f"a non-empty string naming an environment variable, "
+                                    f"got {password_env!r}"
+                                )
+                                continue
+                            # Key presence decides, not truthiness: the README says
+                            # an entry setting both is skipped, and an empty
+                            # plaintext password is still "both set".
+                            if "password" in nas_info:
+                                logger.warning(
+                                    f"NAS '{nas_name}' sets both 'password' and 'password_env' "
+                                    f"in {SETTINGS_FILE}; set only one"
+                                )
+                                continue
+                            password = os.environ.get(password_env, "")
+                            if not password:
+                                logger.warning(
+                                    f"Missing 'password' for NAS '{nas_name}' in {SETTINGS_FILE}: "
+                                    f"environment variable '{password_env}' named by "
+                                    f"'password_env' is unset or empty"
+                                )
+                                continue
+
                         if not password:
                             logger.warning(
-                                f"Missing 'password' for NAS '{nas_name}' in {SETTINGS_FILE}: "
-                                f"environment variable '{password_env}' named by "
-                                f"'password_env' is unset or empty"
+                                f"Missing 'password' for NAS '{nas_name}' in {SETTINGS_FILE}"
                             )
                             continue
-
-                    if not password:
-                        logger.warning(
-                            f"Missing 'password' for NAS '{nas_name}' in {SETTINGS_FILE}"
-                        )
-                        continue
 
                     if explicit_url:
                         base_url = explicit_url
@@ -813,10 +870,49 @@ class SynologyConfig:
         cfg = self.nas_configs.get(nas_name)
         return cfg["base_url"] if cfg else None
 
+    def validate_multi_user(self) -> list[str]:
+        """The multi-user refusal matrix (MULTI_USER_PLAN §6.6, D1).
+
+        Every error here aborts startup: a half-configured multi-user server
+        is a security hole, and silently falling back to single-user
+        behaviour is exactly the dangerous failure mode SECURITY_REVIEW S-01
+        calls out (the flag would be ignored and everyone would share one
+        session with no attribution).
+        """
+        errors = []
+        if not self.http_enabled:
+            errors.append(
+                "MCP_MULTI_USER requires MCP_HTTP=true: multi-user mode is HTTP-only "
+                "(stdio serves one shared session and cannot attribute callers)"
+            )
+        if not self.public_url:
+            errors.append(
+                "MCP_MULTI_USER requires MCP_PUBLIC_URL "
+                "(the OAuth issuer base and the login/relogin page URL)"
+            )
+        else:
+            parts = urlsplit(self.public_url)
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                errors.append(f"MCP_PUBLIC_URL is not a valid absolute URL: {self.public_url!r}")
+            elif parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+                errors.append("MCP_PUBLIC_URL must use https:// unless it points at localhost")
+        if self.access_token_ttl < 1:
+            errors.append("MCP_ACCESS_TOKEN_TTL must be at least 1 second")
+        if self.refresh_token_ttl < 1:
+            errors.append("MCP_REFRESH_TOKEN_TTL must be at least 1 second")
+        if not self.nas_configs:
+            errors.append(
+                "MCP_MULTI_USER requires at least one NAS entry in settings.json "
+                "(the fleet: host/url per device; credentials come from the browser sign-in)"
+            )
+        return errors
+
     def validate_config(self) -> list[str]:
         """Validate configuration and return list of errors."""
         errors = []
-        if not self.has_synology_credentials():
+        if self.multi_user:
+            errors.extend(self.validate_multi_user())
+        elif not self.has_synology_credentials():
             errors.append("No Synology credentials found in secrets.json or .env")
         if self.default_session_timeout < 60:
             errors.append("SESSION_TIMEOUT must be at least 60 seconds")

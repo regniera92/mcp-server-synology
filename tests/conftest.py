@@ -100,6 +100,11 @@ def _catalog_settings_are_hermetic(monkeypatch):
     for cfg in targets:
         monkeypatch.setattr(cfg, "disabled_tool_domains", ())
         monkeypatch.setattr(cfg, "tool_profile", "full")
+        # Same leak as the switches above: a developer .env with
+        # MCP_MULTI_USER=true would change every catalog assertion. Tests
+        # exercising multi-user set the flag themselves (after this fixture,
+        # so their monkeypatch wins).
+        monkeypatch.setattr(cfg, "multi_user", False)
 
 
 

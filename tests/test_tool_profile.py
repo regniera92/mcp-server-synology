@@ -248,7 +248,7 @@ def test_startup_log_names_each_filter_separately(monkeypatch, caplog):
 
     n = len(DOMAINS["container"])
     line = next(r.getMessage() for r in caplog.records if "tools registered" in r.getMessage())
-    assert f"(0 by profile, {n} by MCP_DISABLED_TOOL_DOMAINS)" in line
+    assert f"(0 by profile, {n} by MCP_DISABLED_TOOL_DOMAINS, 0 by multi_user)" in line
     # The counters themselves must split, or the line is cosmetic.
     assert srv._withheld_by_domain == n
     assert srv._withheld_tools == srv._withheld_by_domain

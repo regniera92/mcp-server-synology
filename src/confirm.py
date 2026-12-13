@@ -36,7 +36,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-VERSION = "v2"
+VERSION = "v3"
 
 
 class ConfirmationError(RuntimeError):
@@ -48,8 +48,10 @@ def canonical_args(arguments: dict[str, Any] | None) -> str:
     return json.dumps(arguments or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
-def _signature(secret: bytes, tool: str, arguments: dict[str, Any] | None, expires_at: int, nonce: str) -> str:
-    message = f"{VERSION}\n{tool}\n{expires_at}\n{nonce}\n{canonical_args(arguments)}".encode()
+def _signature(secret: bytes, subject: str, tool: str, arguments: dict[str, Any] | None, expires_at: int, nonce: str) -> str:
+    # v3 (MULTI_USER_PLAN D7): the subject is part of the signed message, so
+    # one user cannot consume another's requestState. Single-user passes "".
+    message = f"{VERSION}\n{subject}\n{tool}\n{expires_at}\n{nonce}\n{canonical_args(arguments)}".encode()
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
 
 
@@ -97,15 +99,15 @@ class ConfirmationTokens:
         self._used: dict[str, int] = {}
         self._lock = threading.RLock()
 
-    def issue(self, tool: str, arguments: dict[str, Any] | None) -> str:
+    def issue(self, tool: str, arguments: dict[str, Any] | None, subject: str = "") -> str:
         with self._lock:
             self._prune_locked()
         expires_at = int(time.time()) + self.ttl_seconds
         nonce = secrets.token_hex(16)
-        signature = _signature(self._secret, tool, arguments, expires_at, nonce)
+        signature = _signature(self._secret, subject, tool, arguments, expires_at, nonce)
         return f"{VERSION}.{expires_at}.{nonce}.{signature}"
 
-    def verify(self, token: str, tool: str, arguments: dict[str, Any] | None) -> int:
+    def verify(self, token: str, tool: str, arguments: dict[str, Any] | None, subject: str = "") -> int:
         """Return the expiry of a valid, unused token; raise ConfirmationError."""
         try:
             version, expires_raw, nonce, signature = token.split(".")
@@ -119,7 +121,7 @@ class ConfirmationTokens:
             raise ConfirmationError("malformed confirmation expiry") from exc
         if expires_at <= int(time.time()):
             raise ConfirmationError("confirmation token has expired")
-        expected = _signature(self._secret, tool, arguments, expires_at, nonce)
+        expected = _signature(self._secret, subject, tool, arguments, expires_at, nonce)
         if not hmac.compare_digest(expected, signature):
             raise ConfirmationError(
                 "confirmation token does not match this tool call "
@@ -131,10 +133,10 @@ class ConfirmationTokens:
                 raise ConfirmationError("confirmation token has already been used")
         return expires_at
 
-    def consume(self, token: str, tool: str, arguments: dict[str, Any] | None) -> int:
+    def consume(self, token: str, tool: str, arguments: dict[str, Any] | None, subject: str = "") -> int:
         """Verify and burn a token in one step."""
         with self._lock:
-            expires_at = self.verify(token, tool, arguments)
+            expires_at = self.verify(token, tool, arguments, subject)
             signature = token.rsplit(".", 1)[1]
             self._used[signature] = expires_at
         return expires_at

@@ -167,6 +167,7 @@ class AuditLog:
         event: str = "tool_call",
         extra: Optional[dict[str, Any]] = None,
         required: bool = False,
+        subject: Optional[str] = None,
     ) -> None:
         """Append a record; required intent records fail before an action runs.
 
@@ -174,6 +175,10 @@ class AuditLog:
         intent marker written before the action, or a refusal decided before
         anything ran. `0` would read as "took no time" and a clock reading as
         an absurd duration, so an unmeasured duration is null and nothing else.
+
+        `subject` (MULTI_USER_PLAN D7) is the lowercased DSM account the call
+        executed for; the key appears ONLY when set, so single-user records
+        stay byte-identical to what they were before multi-user existed.
         """
         if not self.enabled:
             return
@@ -189,6 +194,8 @@ class AuditLog:
             "outcome": outcome,
             "duration_ms": round(duration_ms, 1) if duration_ms is not None else None,
         }
+        if subject:
+            entry["subject"] = subject
         if error:
             entry["error"] = error[:MAX_VALUE_CHARS]
         for key, value in redact(extra or {}).items():

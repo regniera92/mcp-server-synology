@@ -22,6 +22,7 @@ from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
+    OAuthAuthorizationServerProvider,
     RefreshToken,
     TokenError,
     construct_redirect_uri,
@@ -47,8 +48,21 @@ class LoginTransaction:
     expires_at: float
 
 
-class SynologyOAuthProvider:
-    """OAuth 2.1 provider whose login page authenticates against the DSM fleet."""
+class SynologyOAuthProvider(
+    OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]
+):
+    """OAuth 2.1 provider whose login page authenticates against the DSM fleet.
+
+    Explicitly subclasses the SDK's provider protocol (mcp 2.x): the wiring in
+    `run_http` passes this instance to `ProviderTokenVerifier` and
+    `streamable_http_app`, both of which type against the protocol, and the
+    subclass inherits the SDK's default rejection of SEP-990 identity-assertion
+    grants (this deployment keeps `identity_assertion_enabled=False`; DSM
+    accounts sign in through the browser form, never an ID-JAG).
+
+    The SDK wires the provider into /authorize, /token, /register and the
+    discovery documents.
+    """
 
     def __init__(self, settings: MultiUserSettings, state: StateStore, registry: UserSessionRegistry):
         self.settings = settings
