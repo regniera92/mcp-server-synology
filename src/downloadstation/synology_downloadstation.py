@@ -6,6 +6,8 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
+from utils.synology_api import scrub_secrets
+
 logger = logging.getLogger(__name__)
 
 
@@ -122,7 +124,10 @@ class SynologyDownloadStation:
             return data.get("data", {})
 
         except requests.exceptions.RequestException as e:
-            raise Exception(f"Network error: {e}")
+            # SECURITY_REVIEW S-03: requests embeds the full request URL (the
+            # GET form carries `_sid=<live session>` in it) in the exception
+            # text; scrub before it reaches a tool result.
+            raise Exception(f"Network error: {scrub_secrets(e)}") from None
 
     def _get_error_message(self, error_code: str) -> str:
         """Get human-readable error message for error codes."""
@@ -620,4 +625,6 @@ class SynologyDownloadStation:
                 raise Exception(f"FileStation API error {error_code}: {error_msg}")
 
         except Exception as e:
-            raise Exception(f"Could not list downloaded files: {e}")
+            # SECURITY_REVIEW S-03: `e` can be a requests failure whose text
+            # embeds the `_sid=`-bearing URL of the listing call.
+            raise Exception(f"Could not list downloaded files: {scrub_secrets(e)}") from None

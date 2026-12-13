@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
+from utils.synology_api import scrub_secrets
+
 logger = logging.getLogger(__name__)
 
 
@@ -118,6 +120,13 @@ class SynologyFileStation:
                     detailed_errors.append(err_detail)
                 error_message += f" - Details: {'; '.join(detailed_errors)}"
 
+            # A locally-built error (e.g. the scrubbed network_error above)
+            # carries its diagnosis in `message`; DSM's own failures carry
+            # only the code.
+            detail = error_info.get("message")
+            if detail:
+                error_message += f" - {detail}"
+
             raise Exception(error_message)
 
         return data.get("data", {})
@@ -135,24 +144,46 @@ class SynologyFileStation:
         }
 
         if use_post:
-            response = requests.post(
-                self.api_url,
-                data=request_params,
-                headers=self._csrf_headers(post=True),
-                verify=self.verify_ssl,
-                timeout=15,
-            )
+            try:
+                response = requests.post(
+                    self.api_url,
+                    data=request_params,
+                    headers=self._csrf_headers(post=True),
+                    verify=self.verify_ssl,
+                    timeout=15,
+                )
+                response.raise_for_status()
+                return response.json()
+            except requests.RequestException as exc:
+                return self._network_error(exc)
         else:
-            response = requests.get(
-                self.api_url,
-                params=request_params,
-                headers=self._csrf_headers(post=False) or None,
-                verify=self.verify_ssl,
-                timeout=15,
-            )
-        response.raise_for_status()
+            try:
+                response = requests.get(
+                    self.api_url,
+                    params=request_params,
+                    headers=self._csrf_headers(post=False) or None,
+                    verify=self.verify_ssl,
+                    timeout=15,
+                )
+                response.raise_for_status()
+                return response.json()
+            except requests.RequestException as exc:
+                return self._network_error(exc)
 
-        return response.json()
+    @staticmethod
+    def _network_error(exc: requests.RequestException) -> Dict[str, Any]:
+        """A requests failure, scrubbed (SECURITY_REVIEW S-03).
+
+        requests/urllib3 embed the full request URL in the exception text, and
+        the GET form of every FileStation call puts `_sid=<live session>` in
+        its query string. Handlers render exception text straight into tool
+        results, so an unreachable NAS would otherwise write a live session
+        credential into the MCP client's conversation transcript.
+        """
+        return {
+            "success": False,
+            "error": {"code": "network_error", "message": scrub_secrets(exc)},
+        }
 
     @staticmethod
     def _extract_size(file_info: Dict[str, Any]) -> int:
@@ -632,15 +663,21 @@ class SynologyFileStation:
                     # Make the request — thread X-SYNO-TOKEN for DSM 7.3.2+ CSRF;
                     # let requests set Content-Type with the multipart boundary.
                     upload_headers = {"X-SYNO-TOKEN": self.syno_token} if self.syno_token else None
-                    response = session.post(
-                        url,
-                        files=files,
-                        data=data,
-                        headers=upload_headers,
-                        verify=self.verify_ssl,
-                        timeout=15,
-                    )
-                    response.raise_for_status()
+                    try:
+                        response = session.post(
+                            url,
+                            files=files,
+                            data=data,
+                            headers=upload_headers,
+                            verify=self.verify_ssl,
+                            timeout=15,
+                        )
+                        response.raise_for_status()
+                    except requests.RequestException as exc:
+                        # SECURITY_REVIEW S-03: the upload URL is built with
+                        # `_sid=<live session>` in its query string, and
+                        # requests exception text embeds the full URL.
+                        raise Exception(f"Upload failed: {scrub_secrets(exc)}") from None
 
                     result = response.json()
 
@@ -890,20 +927,25 @@ class SynologyFileStation:
         # Use the download API and consume raw bytes. response.text is lossy for
         # binary data because requests decodes it before the MCP sees it.
         download_headers = {"X-SYNO-TOKEN": self.syno_token} if self.syno_token else None
-        response = requests.get(
-            f"{self.base_url}/webapi/entry.cgi",
-            params={
-                "api": "SYNO.FileStation.Download",
-                "version": "2",
-                "method": "download",
-                "path": formatted_path,
-                "_sid": self.session_id,
-            },
-            headers=download_headers,
-            verify=self.verify_ssl,
-            stream=True,
-            timeout=15,
-        )
+        try:
+            response = requests.get(
+                f"{self.base_url}/webapi/entry.cgi",
+                params={
+                    "api": "SYNO.FileStation.Download",
+                    "version": "2",
+                    "method": "download",
+                    "path": formatted_path,
+                    "_sid": self.session_id,
+                },
+                headers=download_headers,
+                verify=self.verify_ssl,
+                stream=True,
+                timeout=15,
+            )
+        except requests.RequestException as exc:
+            # SECURITY_REVIEW S-03: the download params carry `_sid=<live
+            # session>`; requests exception text embeds the full URL.
+            raise Exception(f"Download failed: {scrub_secrets(exc)}") from None
         try:
             response.raise_for_status()
 

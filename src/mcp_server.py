@@ -43,6 +43,7 @@ from paths import (
 )
 from tool_policy import Risk, risk_for
 from tool_safety import fence_content
+from utils.synology_api import scrub_secrets
 from tools import ALL_TOOLS, DOMAINS, LOGIN_TOOL, LOGOUT_TOOL
 from tools._common import ToolSpec
 from trash import (
@@ -274,8 +275,17 @@ class SynologyMCPServer:
                     is_error=True,
                 )
             except Exception as e:
+                # SECURITY_REVIEW S-03: `e` can carry a requests failure whose
+                # text embeds the full URL — `_sid=<live session>` included on
+                # every GET-era DSM call. This text becomes a tool result, i.e.
+                # the client's conversation transcript. Scrub on the way out.
                 return CallToolResult(
-                    content=[types.TextContent(type="text", text=f"Error executing {params.name}: {e!s}")],
+                    content=[
+                        types.TextContent(
+                            type="text",
+                            text=f"Error executing {params.name}: {scrub_secrets(e)}",
+                        )
+                    ],
                     is_error=True,
                 )
 
@@ -1022,7 +1032,11 @@ class SynologyMCPServer:
         except Exception as exc:
             self._record_audit(
                 name, arguments, "error", risk, started,
-                error=f"{type(exc).__name__}: {exc}",
+                # SECURITY_REVIEW S-03: redact() masks secret *key names* in
+                # structured args; the free-text error string is not a dict and
+                # needs scrubbing separately (a requests failure embeds the
+                # `_sid=`-bearing URL here).
+                error=f"{type(exc).__name__}: {scrub_secrets(exc)}",
                 extra={"confirmation": confirmation},
             )
             raise
