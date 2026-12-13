@@ -34,6 +34,8 @@ from filestation import SynologyFileStation
 from health import SynologyHealth
 from iscsi import SynologyISCSI
 from iscsi.synology_iscsi import _uuid_list
+from multiuser.sessions import CURRENT_SCOPE, PendingLogin, SessionScope
+from multiuser.user_sessions import ReauthRequiredError, current_subject
 from nfs import SynologyNFS
 from paths import (
     PathOutsideRootsError,
@@ -162,26 +164,23 @@ class SynologyMCPServer:
     """MCP Server for Synology NAS operations."""
 
     def __init__(self):
-        self.auth_instances: Dict[str, SynologyAuth] = {}
-        self.sessions: Dict[str, str] = {}  # base_url -> session_id
-        self.syno_tokens: Dict[str, str] = {}  # base_url -> SynoToken (CSRF, DSM 7.3.2+)
-        self.filestation_instances: Dict[str, SynologyFileStation] = {}
-        self.downloadstation_instances: Dict[str, SynologyDownloadStation] = {}
-        self.health_instances: Dict[str, SynologyHealth] = {}
-        self.container_instances: Dict[str, SynologyContainer] = {}
-        self.nfs_instances: Dict[str, SynologyNFS] = {}
-        self.iscsi_instances: Dict[str, SynologyISCSI] = {}
-        self.reverse_proxy_instances: Dict[str, SynologyReverseProxy] = {}
-        self.update_instances: Dict[str, SynologyUpdate] = {}
-        self.security_instances: Dict[str, SynologySecurity] = {}
-        # One lock per NAS key, guarding the lazy login in _resolve_base_url.
-        # Created lazily and only ever touched from the event-loop thread, so
-        # the dict itself needs no locking.
+        # Per-NAS session state lives in SessionScope objects (phase 4).
+        # Single-user mode runs on the one global scope, so every property
+        # below reads/writes exactly where a plain instance dict used to;
+        # multi-user dispatch sets CURRENT_SCOPE to the caller's own scope
+        # and the same properties follow it. _global_scope must exist before
+        # anything touches scope state.
+        self._global_scope = SessionScope()
+        # Multi-user only (wired in phase 5): the subject -> record/scope
+        # registry. None in single-user; the scope branch of _dispatch_tool
+        # never runs without it.
+        self._registry = None
+        # Process-level state, identical for every caller: the name->URL
+        # mapping is config-derived, and the lazy-login locks serialise
+        # first-use logins per NAS key. Created lazily and only ever touched
+        # from the event-loop thread, so the dict itself needs no locking.
         self._login_locks: Dict[str, "asyncio.Lock"] = {}
-        self.usermgr_instances: Dict[str, SynologyUserManager] = {}
         self.nas_name_map: Dict[str, str] = {}  # nas_name -> base_url
-        self._session_locks: Dict[str, threading.RLock] = {}
-        self._session_locks_guard = threading.Lock()
         self._tool_registry: Dict[str, tuple[types.Tool, Callable]] = {}
         # One id per process, so lines from a restarted server are still
         # attributable to a single run without relying on timestamps.
@@ -231,6 +230,176 @@ class SynologyMCPServer:
             self._withheld_tools - self._withheld_by_domain,
             self._withheld_by_domain,
         )
+
+    # ------------------------------------------------------------------
+    # Per-caller session state (phase 4)
+    # ------------------------------------------------------------------
+    # These names used to be plain instance dicts initialized in __init__.
+    # They are now views onto the ACTIVE scope: the global scope in
+    # single-user mode (byte-identical behaviour — same dicts, same objects),
+    # and the caller's own scope during multi-user dispatch (_dispatch_tool
+    # sets CURRENT_SCOPE). The setters keep rebinding (`server.sessions =
+    # {...}`, which tests do) working — it replaces the active scope's dict.
+
+    def _active_scope(self) -> SessionScope:
+        """Return the scope this task/thread reads and writes.
+
+        Multi-user dispatch sets CURRENT_SCOPE around _dispatch_tool;
+        everything else (startup, shutdown, single-user requests) gets the
+        one global scope. A server built via __new__ (tests) never ran
+        __init__, so its global scope is created lazily here.
+        """
+        scope = CURRENT_SCOPE.get()
+        if scope is not None:
+            return scope
+        scope = self.__dict__.get("_global_scope")
+        if scope is None:
+            scope = self._global_scope = SessionScope()
+        return scope
+
+    @property
+    def sessions(self) -> Dict[str, str]:
+        """base_url -> DSM session id, for the active caller."""
+        return self._active_scope().sessions
+
+    @sessions.setter
+    def sessions(self, value: Dict[str, str]) -> None:
+        self._active_scope().sessions = value
+
+    @property
+    def syno_tokens(self) -> Dict[str, str]:
+        """base_url -> SynoToken (CSRF, DSM 7.3.2+), for the active caller."""
+        return self._active_scope().syno_tokens
+
+    @syno_tokens.setter
+    def syno_tokens(self, value: Dict[str, str]) -> None:
+        self._active_scope().syno_tokens = value
+
+    @property
+    def auth_instances(self) -> Dict[str, SynologyAuth]:
+        """base_url -> SynologyAuth, for the active caller."""
+        return self._active_scope().auth_instances
+
+    @auth_instances.setter
+    def auth_instances(self, value: Dict[str, SynologyAuth]) -> None:
+        self._active_scope().auth_instances = value
+
+    @property
+    def filestation_instances(self) -> Dict[str, SynologyFileStation]:
+        return self._active_scope().filestation_instances
+
+    @filestation_instances.setter
+    def filestation_instances(self, value: Dict[str, SynologyFileStation]) -> None:
+        self._active_scope().filestation_instances = value
+
+    @property
+    def downloadstation_instances(self) -> Dict[str, SynologyDownloadStation]:
+        return self._active_scope().downloadstation_instances
+
+    @downloadstation_instances.setter
+    def downloadstation_instances(self, value: Dict[str, SynologyDownloadStation]) -> None:
+        self._active_scope().downloadstation_instances = value
+
+    @property
+    def health_instances(self) -> Dict[str, SynologyHealth]:
+        return self._active_scope().health_instances
+
+    @health_instances.setter
+    def health_instances(self, value: Dict[str, SynologyHealth]) -> None:
+        self._active_scope().health_instances = value
+
+    @property
+    def container_instances(self) -> Dict[str, SynologyContainer]:
+        return self._active_scope().container_instances
+
+    @container_instances.setter
+    def container_instances(self, value: Dict[str, SynologyContainer]) -> None:
+        self._active_scope().container_instances = value
+
+    @property
+    def nfs_instances(self) -> Dict[str, SynologyNFS]:
+        return self._active_scope().nfs_instances
+
+    @nfs_instances.setter
+    def nfs_instances(self, value: Dict[str, SynologyNFS]) -> None:
+        self._active_scope().nfs_instances = value
+
+    @property
+    def iscsi_instances(self) -> Dict[str, SynologyISCSI]:
+        return self._active_scope().iscsi_instances
+
+    @iscsi_instances.setter
+    def iscsi_instances(self, value: Dict[str, SynologyISCSI]) -> None:
+        self._active_scope().iscsi_instances = value
+
+    @property
+    def reverse_proxy_instances(self) -> Dict[str, SynologyReverseProxy]:
+        return self._active_scope().reverse_proxy_instances
+
+    @reverse_proxy_instances.setter
+    def reverse_proxy_instances(self, value: Dict[str, SynologyReverseProxy]) -> None:
+        self._active_scope().reverse_proxy_instances = value
+
+    @property
+    def update_instances(self) -> Dict[str, SynologyUpdate]:
+        return self._active_scope().update_instances
+
+    @update_instances.setter
+    def update_instances(self, value: Dict[str, SynologyUpdate]) -> None:
+        self._active_scope().update_instances = value
+
+    @property
+    def security_instances(self) -> Dict[str, SynologySecurity]:
+        return self._active_scope().security_instances
+
+    @security_instances.setter
+    def security_instances(self, value: Dict[str, SynologySecurity]) -> None:
+        self._active_scope().security_instances = value
+
+    @property
+    def usermgr_instances(self) -> Dict[str, SynologyUserManager]:
+        return self._active_scope().usermgr_instances
+
+    @usermgr_instances.setter
+    def usermgr_instances(self, value: Dict[str, SynologyUserManager]) -> None:
+        self._active_scope().usermgr_instances = value
+
+    def _build_scope_for(self, subject: str) -> SessionScope:
+        """Build one subject's scope from the encrypted record registry.
+
+        Runs under the registry's lock (multiuser.user_sessions.scope_for)
+        and performs NO network I/O — logins stay lazy (first tool call per
+        NAS), so the lock is never held across a DSM round trip. With
+        `store_passwords=False` (the default) a stored record carries no
+        password and the scope cannot re-authenticate: fail closed with the
+        relogin guidance rather than guess (SECURITY_REVIEW S-09).
+
+        Dead code until phase 5 sets `self._registry` and `config.multi_user`.
+        """
+        username, password, per_nas = self._registry.credentials_for(subject)
+        if password is None:
+            raise ReauthRequiredError(
+                self._registry.relogin_message(
+                    f"The stored session for {subject} has no saved password."
+                )
+            )
+        scope = SessionScope()
+        for nas_name, nas_cfg in config.nas_configs.items():
+            entry = per_nas.get(nas_name)
+            entry = entry if isinstance(entry, dict) else {}
+            if entry.get("last_error"):
+                # D2: a NAS that refused this account is surfaced by name
+                # instead of being silently retried on every tool call.
+                scope.nas_errors[nas_name] = str(entry["last_error"])
+                continue
+            base_url = nas_cfg["base_url"].rstrip("/")
+            auth = SynologyAuth(base_url, verify_ssl=config.verify_ssl_for(base_url))
+            auth.on_relogin = scope.resync
+            scope.auth_instances[base_url] = auth
+            scope.pending_logins[base_url] = PendingLogin(
+                nas_name, username, password, entry.get("device_id")
+            )
+        return scope
 
     def _create_server(self) -> Server:
         """Create the MCP server with mcp 2.0 constructor-style handlers.
@@ -419,10 +588,13 @@ class SynologyMCPServer:
         return [tool for tool, _ in self._tool_registry.values()]
 
     def _session_lock(self, base_url: str) -> threading.RLock:
-        """Return the shared re-entrant lock for one normalized NAS URL."""
-        normalized = base_url.rstrip("/")
-        with self._session_locks_guard:
-            return self._session_locks.setdefault(normalized, threading.RLock())
+        """Return the shared re-entrant lock for one normalized NAS URL.
+
+        The locks live in the active scope (phase 4): two subjects never
+        contend on the same NAS lock, and a slow first login for one user
+        cannot block another.
+        """
+        return self._active_scope().session_lock(base_url)
 
     def _login_nas(self, nas_name: Optional[str]) -> str:
         """Log in to a configured NAS and return its base_url.
@@ -943,6 +1115,39 @@ class SynologyMCPServer:
         ctx: Optional[ServerRequestContext] = None,
         params: Optional[CallToolRequestParams] = None,
     ) -> list[types.TextContent] | types.InputRequiredResult:
+        """Resolve the caller's scope, then dispatch (caller handles isError).
+
+        Single-user — and every context-less caller (the Xiaozhi bridge, which
+        phase 5 refuses in multi-user mode) — dispatches against the global
+        scope exactly as before the refactor.
+
+        Multi-user: the OAuth subject comes from the request's access token
+        (`auth_context_var`, which `asyncio.to_thread` copies into the worker
+        threads the handlers run in); the subject's `SessionScope` is built
+        from the encrypted record registry on first use and set as
+        `CURRENT_SCOPE` for the duration of the call, so every session
+        read/write inside the handler lands in that caller's own scope. A
+        missing or unbound subject fails closed with `ReauthRequiredError` —
+        there is no shared fallback session in multi-user mode.
+        """
+        if not getattr(config, "multi_user", False):
+            return await self._dispatch_in_scope(name, arguments, ctx, params)
+
+        subject = current_subject()  # raises ReauthRequiredError: fail closed
+        scope = self._registry.scope_for(subject, self._build_scope_for)
+        token = CURRENT_SCOPE.set(scope)
+        try:
+            return await self._dispatch_in_scope(name, arguments, ctx, params)
+        finally:
+            CURRENT_SCOPE.reset(token)
+
+    async def _dispatch_in_scope(
+        self,
+        name: str,
+        arguments: dict,
+        ctx: Optional[ServerRequestContext] = None,
+        params: Optional[CallToolRequestParams] = None,
+    ) -> list[types.TextContent] | types.InputRequiredResult:
         """Dispatch a tool call, raising on failure (caller handles isError)."""
         logger.debug(f"Executing tool: {name}")
         try:
@@ -1098,21 +1303,11 @@ class SynologyMCPServer:
     def _service_instance_dicts(self):
         """Canonical set of per-domain instance caches keyed by base_url.
 
-        Returned as one tuple so session login/relogin/logout/cleanup all evict
-        the same set; adding a new service means updating this one place.
+        Delegates to the active scope (phase 4), which keeps one tuple as the
+        single place to update; session login/relogin/logout/cleanup all evict
+        the same set.
         """
-        return (
-            self.filestation_instances,
-            self.downloadstation_instances,
-            self.health_instances,
-            self.container_instances,
-            self.nfs_instances,
-            self.iscsi_instances,
-            self.reverse_proxy_instances,
-            self.usermgr_instances,
-            self.update_instances,
-            self.security_instances,
-        )
+        return self._active_scope().service_instance_dicts()
 
     def _get_base_url(self, arguments: dict, *, allow_login: bool = True) -> str:
         """Get base URL from arguments or config.
@@ -1207,21 +1402,12 @@ class SynologyMCPServer:
     ) -> None:
         """Resync cached session state after a transparent relogin (DSM 119 recovery).
 
-        SynologyAuth invokes this once it re-authenticates an expired session.
-        Without it, self.sessions / self.syno_tokens keep the dead SID — so logout
-        would target the expired session (leaking the new one) and lazily-created
-        subsystems would start with a stale SID. Mirrors the post-login bookkeeping.
+        Delegates to the active scope's `resync` (phase 4): single-user runs
+        on the global scope exactly as before; multi-user callbacks are bound
+        per scope in `_build_scope_for`, so the refreshed SID always lands in
+        the scope that owns the session — never another caller's.
         """
-        if not session_id:
-            return
-        self.sessions[base_url] = session_id
-        if syno_token:
-            self.syno_tokens[base_url] = syno_token
-        else:
-            self.syno_tokens.pop(base_url, None)
-        # Drop cached service instances so they rebuild with the refreshed session.
-        for inst_dict in self._service_instance_dicts():
-            inst_dict.pop(base_url, None)
+        self._active_scope().resync(base_url, session_id, syno_token)
 
     async def _handle_login(self, arguments: dict) -> list[types.TextContent]:
         """Handle Synology login."""
