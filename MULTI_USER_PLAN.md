@@ -464,3 +464,25 @@ required it. These amendments are normative; the sections they touch are marked.
     merged device tokens; a second sign-in logs the evicted scope's sessions
     out. `reauth_required` refusals are now audited under the subject and
     rendered as structured tool errors.
+15. **Review follow-ups (both adversarial reviewers agreed on the core):**
+    - The evicted-scope logout happens at the **route level**: the routes
+      capture the cached scope *before* `complete_login`/`save_login` pops it
+      (the pop itself never logs out, and `cache_warm_scope` can never see the
+      previous one in the real flow), then log it out — off the event loop —
+      after the warm scope is installed. Public wrapper:
+      `UserSessionRegistry.logout_scope`.
+    - Fleet login **presents the record's stored trusted-device tokens** so 2FA
+      accounts skip the OTP re-prompt at sign-in — but never alongside a
+      user-entered code, because `login_with_session` sends `device_id`
+      INSTEAD of `otp_code` (a stale token plus a fresh code would loop on 403).
+    - A fresh `/login` **merges** the fleet results like `/relogin` does: a
+      transient NAS outage no longer destroys stored `did`s.
+    - `reauth_required` refusals raised **deep inside a handler** (the 403
+      branch of `_login_scope_nas`) are audited with that label, not `"error"`;
+      the scope-build refusal records the tool's **argument-escalated** risk
+      (`copy_file` + `overwrite=true` → destructive) or `unknown_tool` when the
+      name is not registered.
+    - Warm-scope build failures degrade to "sign in again on the first tool
+      call" (logged) instead of a 500 after the OAuth transaction is burned.
+    - `SynologyAuth.remember_device_id()` replaces the private-attribute
+      reach-in for carrying a stored `did` into the warm auth's cache.

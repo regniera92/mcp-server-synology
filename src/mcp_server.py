@@ -1257,11 +1257,24 @@ class SynologyMCPServer:
             # re-auth loop is invisible in the audit trail — the failure
             # happens before _dispatch_in_scope records anything.
             tool_entry = self._tool_registry.get(name)
-            risk = risk_for(tool_entry[0].annotations, name) if tool_entry else Risk.DESTRUCTIVE
-            self._record_audit(
-                name, arguments, "reauth_required", risk, None,
-                error=str(exc), subject=subject,
-            )
+            if tool_entry is None:
+                # The scope failure happens before the dispatch body's
+                # unknown-tool check: label the trail with what the call
+                # actually is, not with the scope failure.
+                self._record_audit(
+                    name, arguments, "unknown_tool", Risk.DESTRUCTIVE, None,
+                    error=str(exc), subject=subject,
+                )
+            else:
+                # risk_for WITH the arguments: an overwrite=true copy or a
+                # set_user-with-password is DESTRUCTIVE even when its base
+                # annotation is not — the call never ran, but the trail must
+                # not under-report what was asked for.
+                risk = risk_for(tool_entry[0].annotations, name, arguments)
+                self._record_audit(
+                    name, arguments, "reauth_required", risk, None,
+                    error=str(exc), subject=subject,
+                )
             raise
         token = CURRENT_SCOPE.set(scope)
         try:
@@ -1376,7 +1389,12 @@ class SynologyMCPServer:
             result = await handler(execution_arguments)
         except Exception as exc:
             self._record_audit(
-                name, arguments, "error", risk, started,
+                name, arguments,
+                # A reauth refused deep inside a handler (e.g. the 403 branch
+                # of _login_scope_nas) is the same semantic event as the
+                # scope-build refusal — one label, not two (review F-4b).
+                "reauth_required" if isinstance(exc, ReauthRequiredError) else "error",
+                risk, started,
                 # SECURITY_REVIEW S-03: redact() masks secret *key names* in
                 # structured args; the free-text error string is not a dict and
                 # needs scrubbing separately (a requests failure embeds the

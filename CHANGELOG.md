@@ -44,6 +44,17 @@
   evicted scope's sessions out; `reauth_required` refusals are now audited under
   the subject and rendered as structured errors. See `MULTI_USER_PLAN.md` §14.14.
 
+- **Sign-in polish from the post-implementation reviews.** A second sign-in (or
+  a revocation) now logs the evicted scope's DSM sessions out instead of
+  leaving them dangling on the NAS; fleet login presents the stored
+  trusted-device token so 2FA accounts skip the OTP re-prompt (a
+  user-entered code always takes precedence over a stored token); a fresh
+  `/login` merges instead of clobbering the fleet record, so a transient NAS
+  outage no longer destroys stored device tokens; and `reauth_required`
+  refusals are labelled consistently in the audit trail — including ones
+  raised deep inside a handler, with the tool's argument-escalated risk.
+  See `MULTI_USER_PLAN.md` §14.15.
+
 ### Changed
 - **BREAKING: `X-Forwarded-For` is trusted only from loopback and `MCP_HTTP_TRUSTED_PROXIES`**
   (security review S-04). The old rule believed *any* private peer — but the private ranges cover

@@ -166,6 +166,16 @@ class UserSessionRegistry:
         with self._lock:
             return self._scopes.get(subject)
 
+    def logout_scope(self, scope: Any) -> None:
+        """Best-effort logout of one scope's DSM sessions (public wrapper).
+
+        The login routes use it for the scope an earlier sign-in cached and
+        `save_login` popped: the pop happens inside the registry lock and must
+        not carry network I/O, so the routes capture the old scope BEFORE
+        signing in and log it out here afterwards. None is a no-op.
+        """
+        self._logout_scope(scope)
+
     def cache_warm_scope(self, subject: str, scope: Any) -> None:
         """Install a pre-built scope for `subject`, logging out any previous one.
 

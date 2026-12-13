@@ -31,7 +31,7 @@ from multiuser.sessions import CURRENT_SCOPE, PendingLogin
 from multiuser.settings import MultiUserSettings
 from multiuser.state import StateStore
 from multiuser.user_sessions import ReauthRequiredError, UserSessionRegistry
-from tools import DOMAINS, LOGIN_TOOL, LOGOUT_TOOL, READ_ONLY, ToolSpec
+from tools import ADDITIVE, DOMAINS, LOGIN_TOOL, LOGOUT_TOOL, READ_ONLY, ToolSpec
 
 BASE = "http://nas1.test:5000"
 FLEET_CONFIGS = {
@@ -420,6 +420,88 @@ class TestReauthRequiredRendering:
             assert payload["error"]["code"] == "reauth_required"
             assert "https://mcp.test/relogin" in payload["error"]["message"]
 
+            line = json.loads((tmp_path / "audit.jsonl").read_text().strip().splitlines()[-1])
+            # "anything" is not a registered tool: the scope failure happens
+            # before the dispatch body's unknown-tool check, and the trail
+            # keeps the accurate label.
+            assert line["outcome"] == "unknown_tool"
+            assert line["subject"] == "alice"
+        finally:
+            state.close()
+
+    def test_reauth_refusal_of_a_registered_tool_keeps_its_label_and_risk(
+        self, multi_user, tmp_path
+    ):
+        """A refusal for a REGISTERED tool is labelled reauth_required, and
+        the recorded risk includes the argument escalations the call was
+        going to make (copy_file + overwrite=true -> DESTRUCTIVE)."""
+
+        settings = MultiUserSettings(public_url="https://mcp.test")
+        state = StateStore(tmp_path / "state.db", StateEncryption(Fernet.generate_key()))
+        registry = UserSessionRegistry(settings, state)
+        registry.save_login("alice", "alice", None, {})  # no password on disk
+        try:
+            srv = make_server(tmp_path, registry=registry)
+
+            async def stub(arguments):  # never reached: the scope fails first
+                raise AssertionError("must not run")
+
+            srv._register_tool(
+                ToolSpec(
+                    "copy_file",
+                    "Copy",
+                    {"type": "object", "properties": {"overwrite": {"type": "boolean"}}},
+                    stub,
+                    ADDITIVE,
+                )
+            )
+            set_caller("alice")
+            with pytest.raises(ReauthRequiredError):
+                asyncio.run(
+                    srv._dispatch_tool(
+                        "copy_file",
+                        {"source_path": "/a", "destination_folder": "/b", "overwrite": True},
+                    )
+                )
+            line = json.loads((tmp_path / "audit.jsonl").read_text().strip().splitlines()[-1])
+            assert line["outcome"] == "reauth_required"
+            assert line["risk"] == "destructive"  # escalated by overwrite=true
+            assert line["subject"] == "alice"
+        finally:
+            state.close()
+
+    def test_reauth_raised_inside_a_handler_is_labelled_too(
+        self, multi_user, fleet, tmp_path, monkeypatch
+    ):
+        """F-4b: the 403 branch of _login_scope_nas raises ReauthRequiredError
+        DEEP inside dispatch (via a handler's lazy login) — the audit must
+        say reauth_required, not the generic error."""
+        settings = MultiUserSettings(public_url="https://mcp.test")
+        state = StateStore(tmp_path / "state.db", StateEncryption(Fernet.generate_key()))
+        registry = UserSessionRegistry(settings, state)
+        registry.save_login("alice", "alice", "pw-alice", {})
+        try:
+
+            def factory_403(base_url, verify_ssl=False):
+                auth = FakeAuth(base_url, verify_ssl)
+                auth.result = {"success": False, "error": {"code": 403}}
+                return auth
+
+            monkeypatch.setattr("mcp_server.SynologyAuth", factory_403)
+            srv = make_server(tmp_path, registry=registry)
+
+            async def whoami(arguments):
+                srv._get_base_url({"nas_name": "nas1"})
+                return [types.TextContent(type="text", text="ok")]
+
+            srv._register_tool(
+                ToolSpec(
+                    "whoami", "T", {"type": "object", "properties": {}}, whoami, READ_ONLY
+                )
+            )
+            set_caller("alice")
+            with pytest.raises(ReauthRequiredError):
+                asyncio.run(srv._dispatch_tool("whoami", {}))
             line = json.loads((tmp_path / "audit.jsonl").read_text().strip().splitlines()[-1])
             assert line["outcome"] == "reauth_required"
             assert line["subject"] == "alice"

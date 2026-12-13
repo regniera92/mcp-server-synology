@@ -331,6 +331,15 @@ class SynologyAuth:
                     logger.warning("on_relogin callback failed for %s: %s", self.base_url, exc)
             return success
 
+    def remember_device_id(self, device_id: Optional[str]) -> None:
+        """Cache a trusted-device token from a stored record for relogin().
+
+        Only fills an empty cache: a token the current login obtained wins,
+        and an existing cached token is never silently replaced.
+        """
+        if device_id and not self._cached_device_id:
+            self._cached_device_id = device_id
+
     def logout(
         self, session_id: Optional[str] = None, session_type: Optional[str] = None
     ) -> Dict[str, Any]:

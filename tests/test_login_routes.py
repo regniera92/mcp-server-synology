@@ -44,8 +44,9 @@ FLEET = {
 class FakeAuth:
     """Stands in for SynologyAuth: scripted per-NAS results, logout tracking,
     and the post-login session state (current_session_id / current_syno_token
-    / current_device_id) the warm-scope builder reads — exactly what the real
-    instance holds after a successful login."""
+    / current_device_id / _cached_device_id) the warm-scope builder and
+    silent relogin read — exactly what the real instance holds after a
+    successful login."""
 
     def __init__(self, base_url, verify_ssl=False, results=None):
         self.base_url = base_url
@@ -56,6 +57,7 @@ class FakeAuth:
         self.current_session_id = None
         self.current_syno_token = None
         self.current_device_id = None
+        self._cached_device_id = None
 
     def login(self, username, password, otp_code=None, device_id=None):
         self.login_calls.append((username, password, otp_code, device_id))
@@ -67,8 +69,16 @@ class FakeAuth:
             data = result.get("data") or {}
             self.current_session_id = data.get("sid")
             self.current_syno_token = data.get("synotoken")
-            self.current_device_id = data.get("device_id") or data.get("did")
+            # The real SynologyAuth falls back to the INPUT device_id when
+            # the response does not echo one (steady-state path).
+            did = data.get("device_id") or data.get("did") or device_id
+            self.current_device_id = did
+            self._cached_device_id = did
         return result
+
+    def remember_device_id(self, device_id):
+        if device_id and not self._cached_device_id:
+            self._cached_device_id = device_id
 
     def logout(self):
         self.logged_out = True
@@ -326,6 +336,12 @@ def test_post_login_403_prompts_for_otp_then_succeeds(env):
     assert second.status == 302
     record = env.state.load_user_session("alice")
     assert record["nass"]["nas1"] == {"device_id": "DID-V6", "last_error": None}
+    # The OTP success warms the scope too: the session, the per-NAS did, and
+    # the did carried into the auth's silent-relogin cache.
+    scope = env.registry.cached_scope("alice")
+    assert scope.sessions == {NAS1: "SID-abc"}
+    assert scope.pending_logins[NAS1].device_id == "DID-V6"
+    assert scope.auth_instances[NAS1]._cached_device_id == "DID-V6"
 
 
 def test_post_login_success_redirects_stores_record_and_warms_scope(env):
@@ -388,6 +404,188 @@ def test_warm_scope_satisfies_scope_for_without_a_stored_password(env):
     assert scope.sessions == {NAS1: "SID-abc"}
     # …and nothing was persisted: the password is still not on disk.
     assert env.state.load_user_session("alice")["password"] is None
+
+
+def test_second_sign_in_logs_out_the_first_warm_scope(env):
+    """F-1 integrated: save_login pops the cached scope WITHOUT logging it
+    out, and cache_warm_scope can never see it afterwards — the routes must
+    capture the old scope before signing in and log it out after. Without
+    that, every re-sign-in dangles a live DSM session on the NAS."""
+    factory = make_factory({NAS1: {"default": ok()}, NAS2: {"default": ok()}})
+    app, _ = build_app(env, factory)
+    headers = [("Content-Type", "application/x-www-form-urlencoded")]
+
+    tx1 = run(new_transaction(env.provider))
+    first = run(_request(app, "POST", "/login", body=login_body(env, tx1), headers=headers))
+    assert first.status == 302
+    first_scope = env.registry.cached_scope("alice")
+    first_auths = list(first_scope.auth_instances.values())
+    assert first_auths and not any(a.logged_out for a in first_auths)
+
+    tx2 = run(new_transaction(env.provider))
+    second = run(_request(app, "POST", "/login", body=login_body(env, tx2), headers=headers))
+    assert second.status == 302
+
+    second_scope = env.registry.cached_scope("alice")
+    assert second_scope is not first_scope
+    assert all(a.logged_out for a in first_auths), "the first sign-in's sessions dangle on the NAS"
+    assert not any(a.logged_out for a in second_scope.auth_instances.values())
+
+
+def test_fleet_login_presents_the_stored_device_token(env):
+    """F-2: a 2FA account's stored did is presented at sign-in, so DSM
+    skips the OTP re-prompt instead of demanding a fresh code every time."""
+    env.registry.save_login(
+        "alice",
+        "alice",
+        None,
+        {
+            "nas1": {"device_id": "DID-STORED-1", "last_error": None},
+            "nas2": {"device_id": "DID-STORED-2", "last_error": None},
+        },
+    )
+    factory = make_factory({NAS1: {"default": ok()}, NAS2: {"default": ok()}})
+    app, _ = build_app(env, factory)
+    get = run(_request(app, "GET", "/relogin"))
+    cookie = _cookie_value(get)
+    body = urlencode({"username": "alice", "password": SECRET_PASSWORD, "csrf": cookie}).encode()
+    response = run(
+        _request(
+            app,
+            "POST",
+            "/relogin",
+            body=body,
+            headers=[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Cookie", f"synology_mcp_relogin_csrf={cookie}"),
+            ],
+        )
+    )
+    assert response.status == 200
+    by_url = {auth.base_url: auth for auth in factory.created}
+    assert by_url[NAS1].login_calls[0][3] == "DID-STORED-1"
+    assert by_url[NAS2].login_calls[0][3] == "DID-STORED-2"
+
+
+def test_otp_entry_takes_precedence_over_the_stored_token(env):
+    """The stored did is NEVER sent alongside a user-entered code:
+    login_with_session sends device_id INSTEAD of otp_code, so a stale token
+    plus a fresh code would loop on 403 forever."""
+    env.registry.save_login(
+        "alice", "alice", None, {"nas1": {"device_id": "DID-STORED", "last_error": None}}
+    )
+    factory = make_factory(
+        {NAS1: {"default": fail(403), "with_otp": ok()}, NAS2: {"default": ok()}}
+    )
+    app, _ = build_app(env, factory)
+    get = run(_request(app, "GET", "/relogin"))
+    cookie = _cookie_value(get)
+    body = urlencode(
+        {
+            "username": "alice",
+            "password": SECRET_PASSWORD,
+            "otp_code": "123456",
+            "csrf": cookie,
+        }
+    ).encode()
+    response = run(
+        _request(
+            app,
+            "POST",
+            "/relogin",
+            body=body,
+            headers=[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Cookie", f"synology_mcp_relogin_csrf={cookie}"),
+            ],
+        )
+    )
+    assert response.status == 200
+    by_url = {auth.base_url: auth for auth in factory.created}
+    # nas1: the code went, the stored token did NOT.
+    assert by_url[NAS1].login_calls[0] == ("alice", SECRET_PASSWORD, "123456", None)
+
+
+def test_fresh_login_merges_stored_device_ids(env):
+    """F-3: /login merges like /relogin — a transient NAS outage during a
+    fresh sign-in must not destroy the stored device tokens."""
+    env.registry.save_login(
+        "alice",
+        "Alice",
+        None,
+        {"nas2": {"device_id": "DID-OLD-2", "last_error": None}},
+    )
+    factory = make_factory({NAS1: {"default": ok()}}, broken=(NAS2,))
+    app, _ = build_app(env, factory)
+    tx = run(new_transaction(env.provider))
+    response = run(
+        _request(
+            app,
+            "POST",
+            "/login",
+            body=login_body(env, tx),
+            headers=[("Content-Type", "application/x-www-form-urlencoded")],
+        )
+    )
+    assert response.status == 302
+    record = env.state.load_user_session("alice")
+    assert record["nass"]["nas2"] == {
+        "device_id": "DID-OLD-2",  # kept despite the outage
+        "last_error": "DSM error code unreachable",
+    }
+    assert record["nass"]["nas1"]["device_id"] == "DID-1"
+
+
+def test_warm_scope_resync_on_session_refresh(env):
+    """The warm scope's auths are wired to scope.resync: a silent relogin
+    (DSM 106/107/119 recovery) refreshes the scope's session and evicts the
+    stale service clients — the mid-process expiry path."""
+    factory = make_factory({NAS1: {"default": ok()}, NAS2: {"default": fail(400)}})
+    app, _ = build_app(env, factory)
+    tx = run(new_transaction(env.provider))
+    run(
+        _request(
+            app,
+            "POST",
+            "/login",
+            body=login_body(env, tx),
+            headers=[("Content-Type", "application/x-www-form-urlencoded")],
+        )
+    )
+    scope = env.registry.cached_scope("alice")
+    scope.filestation_instances[NAS1] = object()  # a cached service client
+
+    auth = scope.auth_instances[NAS1]
+    auth.on_relogin(NAS1, "sid-fresh", "tok-fresh")
+
+    assert scope.sessions[NAS1] == "sid-fresh"
+    assert scope.syno_tokens[NAS1] == "tok-fresh"
+    assert NAS1 not in scope.filestation_instances
+
+
+def test_success_without_sid_is_dropped_from_the_warm_scope(env):
+    """A 'success' carrying no sid has no session to warm: the NAS is
+    dropped from the scope (fail-closed later via pending_logins, never a
+    half-live scope) and is not mistaken for a refusal."""
+    factory = make_factory(
+        {NAS1: {"default": {"success": True, "data": {}}}, NAS2: {"default": ok()}}
+    )
+    app, _ = build_app(env, factory)
+    tx = run(new_transaction(env.provider))
+    response = run(
+        _request(
+            app,
+            "POST",
+            "/login",
+            body=login_body(env, tx),
+            headers=[("Content-Type", "application/x-www-form-urlencoded")],
+        )
+    )
+    assert response.status == 302
+    scope = env.registry.cached_scope("alice")
+    assert NAS1 not in scope.sessions
+    assert NAS1 not in scope.nas_errors  # dropped, not failed
+    assert scope.sessions == {NAS2: "SID-abc"}
 
 
 def test_post_login_persists_password_when_enabled(tmp_path):
@@ -544,6 +742,9 @@ def test_relogin_success_updates_the_record_and_merges_device_ids(env):
     assert scope.sessions == {NAS2: "SID-abc"}
     assert scope.nas_errors == {"nas1": "DSM error code unreachable"}
     assert scope.pending_logins[NAS2].device_id == "DID-OLD-2"  # merged did kept
+    # The merged did is carried into the auth's silent-relogin cache, even
+    # though the fresh login response echoed no did.
+    assert scope.auth_instances[NAS2]._cached_device_id == "DID-OLD-2"
 
 
 def test_relogin_failure_writes_nothing_and_does_not_enumerate(env):

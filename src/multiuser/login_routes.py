@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import logging
 import secrets
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qsl
@@ -57,6 +58,8 @@ from utils.synology_api import scrub_secrets
 # SameSite=Strict means a cross-site form post never carries the cookie, so
 # the hidden form field (which an attacker's page cannot read) must match.
 _RELOGIN_COOKIE = "synology_mcp_relogin_csrf"
+
+logger = logging.getLogger(__name__)
 
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
@@ -156,21 +159,33 @@ async def _fleet_login(
     username: str,
     password: str,
     otp_code: Optional[str],
+    stored: Optional[dict[str, Any]] = None,
 ) -> tuple[dict[str, Any], bool, bool, dict[str, Any]]:
     """Try the account against every configured NAS (D6).
 
     Returns `(per_nas, any_ok, otp_needed, auths)`. `per_nas` maps every NAS
     name to `{"device_id": ..., "last_error": ...}` so failed NASes are
-    surfaced by name (D2) instead of vanishing. `auths` holds the instances
-    for the best-effort logout of the sessions validation created.
+    surfaced by name (D2) instead of vanishing. `auths` holds the validated
+    auth instances; the caller hands their sessions to the caller's warm
+    scope.
+
+    `stored` is the record's existing per-NAS entries: their trusted-device
+    tokens are presented so 2FA accounts skip the OTP re-prompt on sign-in
+    (review F-2) — but never alongside a user-entered code, because
+    `login_with_session` sends `device_id` INSTEAD of `otp_code`, and a stale
+    token plus a fresh code would loop on 403 forever.
     """
     auths: dict[str, Any] = {}
+    stored = stored or {}
 
     async def one(name: str, cfg: dict) -> tuple[str, dict]:
         try:
             auth = auth_factory(cfg["base_url"], cfg.get("verify_ssl", False))
             auths[name] = auth
-            result = await asyncio.to_thread(auth.login, username, password, otp_code, None)
+            entry = stored.get(name)
+            stored_did = entry.get("device_id") if isinstance(entry, dict) else None
+            did = None if otp_code else stored_did
+            result = await asyncio.to_thread(auth.login, username, password, otp_code, did)
             if not isinstance(result, dict):
                 raise TypeError("login did not return a dict")
             return name, result
@@ -239,16 +254,28 @@ def _warm_scope(
         auth.on_relogin = scope.resync
         scope.auth_instances[base_url] = auth
         did = entry.get("device_id")
-        if did and not getattr(auth, "current_device_id", None):
-            # The record's trusted-device token is the one relogin() should
-            # present when the session expires; the steady-state login path
-            # does not echo the did back, so carry it from the (merged)
-            # record into the auth instance's cache.
-            auth._cached_device_id = did  # noqa: SLF001 - same codebase
+        if did:
+            # The record's trusted-device token is what relogin() presents
+            # when the session expires; the steady-state login path does not
+            # echo it back. remember_device_id only fills an empty cache, so
+            # a token the login itself obtained wins.
+            remember = getattr(auth, "remember_device_id", None)
+            if callable(remember):
+                remember(did)
+            elif not getattr(auth, "current_device_id", None):
+                auth._cached_device_id = did  # noqa: SLF001 - fake without the setter
         scope.pending_logins[base_url] = PendingLogin(
             name, username, password, did
         )
     return scope
+
+
+def _stored_per_nas(registry: UserSessionRegistry, subject: str) -> dict[str, Any]:
+    """The subject's stored per-NAS entries, or {} (no record yet)."""
+    try:
+        return registry.credentials_for(subject)[2] or {}
+    except Exception:
+        return {}
 
 
 def _merge_per_nas(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
@@ -341,8 +368,10 @@ def build_login_routes(
                 ),
             )
 
+        subject = username.lower()
+        old_per_nas = _stored_per_nas(registry, subject)
         per_nas, any_ok, otp_needed, auths = await _fleet_login(
-            auth_factory, fleet, username, password, otp_code
+            auth_factory, fleet, username, password, otp_code, old_per_nas
         )
         if not any_ok:
             return _page(
@@ -358,6 +387,13 @@ def build_login_routes(
                 ),
             )
 
+        # F-3: merge instead of clobber — a transient NAS outage during a
+        # fresh sign-in must not destroy the stored device tokens.
+        per_nas = _merge_per_nas(old_per_nas, per_nas)
+        # F-1: capture the scope an earlier sign-in cached BEFORE
+        # complete_login -> save_login pops it; the pop never logs out, so
+        # the old sessions must be ended here or they dangle on the NAS.
+        evicted = registry.cached_scope(subject)
         redirect = await provider.complete_login(
             transaction,
             username,
@@ -365,10 +401,19 @@ def build_login_routes(
             per_nas,
         )
         # The validated sessions become the caller's live scope: the first
-        # tool calls ride them instead of demanding a stored password.
-        registry.cache_warm_scope(
-            username.lower(), _warm_scope(fleet, per_nas, auths, username, password)
-        )
+        # tool calls ride them instead of demanding a stored password. A
+        # failure here degrades to "sign in again on the first tool call" —
+        # never a 500 after the transaction is already burned.
+        try:
+            registry.cache_warm_scope(
+                subject, _warm_scope(fleet, per_nas, auths, username, password)
+            )
+        except Exception:
+            logger.exception(
+                "warm scope failed after a successful sign-in; the first tool "
+                "call will ask for relogin"
+            )
+        await asyncio.to_thread(registry.logout_scope, evicted)
         return RedirectResponse(redirect, status_code=302, headers=dict(_NO_STORE))
 
     async def relogin(request: Request) -> Response:
@@ -413,8 +458,10 @@ def build_login_routes(
                 status=400,
             )
 
+        subject = username.lower()
+        old_per_nas = _stored_per_nas(registry, subject)
         per_nas, any_ok, otp_needed, auths = await _fleet_login(
-            auth_factory, fleet, username, password, otp_code
+            auth_factory, fleet, username, password, otp_code, old_per_nas
         )
         if not any_ok:
             # Uniform error text: /relogin is unauthenticated and must not
@@ -425,13 +472,10 @@ def build_login_routes(
             )
             return _page("Re-authenticate", body)
 
-        subject = username.lower()
-        try:
-            old_record = registry.credentials_for(subject)
-            old_per_nas = old_record[2]
-        except Exception:
-            old_per_nas = {}  # no stored record yet: nothing to merge
         merged = _merge_per_nas(old_per_nas, per_nas)
+        # F-1: capture before save_login pops the cached scope (the pop
+        # never logs out); end the old sessions after the warm one is in.
+        evicted = registry.cached_scope(subject)
         registry.save_login(
             subject,
             username,
@@ -441,10 +485,19 @@ def build_login_routes(
         # Same contract as /login: the freshly validated sessions warm the
         # caller's scope, so the next tool call works immediately. The merged
         # per-NAS results feed the warm scope, keeping known-good device
-        # tokens for NASes this sign-in could not reach.
-        registry.cache_warm_scope(
-            subject, _warm_scope(fleet, merged, auths, username, password)
-        )
+        # tokens for NASes this sign-in could not reach. A warm-scope failure
+        # degrades to "sign in again on the first tool call", never a 500
+        # after the record is already stored.
+        try:
+            registry.cache_warm_scope(
+                subject, _warm_scope(fleet, merged, auths, username, password)
+            )
+        except Exception:
+            logger.exception(
+                "warm scope failed after a successful relogin; the first tool "
+                "call will ask for relogin"
+            )
+        await asyncio.to_thread(registry.logout_scope, evicted)
         return _page(
             "Re-authenticated",
             "<h1>Credentials updated</h1>"
