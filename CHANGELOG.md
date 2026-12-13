@@ -3,16 +3,50 @@
 ## [Unreleased]
 
 ### Added
+- **Multi-user mode (OAuth 2.1) — one shared instance, many humans.** `MCP_MULTI_USER=true`
+  (or `server.multi_user.enabled` in settings.json) turns the server into an OAuth
+  authorization server whose login page authenticates each person with their **own DSM
+  account** (designed for Open Web UI's `oauth_2.1` connection type). Every tool call then
+  executes in that caller's own DSM session — DSM's per-account ACLs are the rights engine —
+  and the audit trail records the `subject`. Phases 3–6 of `MULTI_USER_PLAN.md` plus the
+  security-review gating fixes: encrypted state store (Fernet, SQLite 0600 in a 0700 dir),
+  refresh tokens with expiry and scope-pinned rotation, `/login` + `/relogin` browser flows
+  (fleet-validated, credential-verified, no-store, no credential echoes), per-subject
+  `SessionScope` isolation, subject-bound confirmation state (v3), D4 configured-fleet-only
+  target rules, the `users` domain and login/logout tools withheld in this mode, and loud
+  refusal to start on stdio, with Xiaozhi, or on any misconfiguration. New env:
+  `MCP_PUBLIC_URL`, `MCP_STATE_DIR`, `MCP_STATE_KEY`, `MCP_STORE_PASSWORDS` (default **off** —
+  amending plan D5 per the security review), `MCP_ACCESS_TOKEN_TTL`,
+  `MCP_REFRESH_TOKEN_TTL`. New `docker-compose.multiuser.yml` (loopback publish, state
+  volume, hardened runtime). See the README's "Multi-user mode" section.
+- **`MCP_HTTP_TRUSTED_PROXIES`** — the peers whose `X-Forwarded-For` the endpoint believes,
+  comma-separated IPs/CIDRs (malformed entries abort startup). Loopback is always believed;
+  every other private peer is **not** by any more (see Changed).
 - **`MCP_HTTP_ALLOWED_CLIENT_IPS` — pin the HTTP endpoint's callers by IP or CIDR.** A comma-separated
   allow-list (bare addresses or networks); when set, requests from any other source address are refused
   with `403 client_ip_not_allowed` before reaching any tool, and a malformed entry aborts startup. Empty
   (the default) keeps today's behaviour: the endpoint is open to anyone who can reach it. The real caller
-  behind a reverse proxy is read from `X-Forwarded-For` (first token), trusted only from loopback/private
-  peers so a direct public client cannot spoof its way in. The browser-facing sign-in routes (`/login`,
-  `/relogin`, `/authorize`, `/health` — added with multi-user mode) are exempt; `/mcp` and the OAuth
-  token/registration routes are always filtered. See `src/caller_filter.py` and the README Security note.
+  behind a reverse proxy is read from `X-Forwarded-For` (first token). The browser-facing sign-in routes
+  (`/login`, `/relogin`, `/authorize`, `/health` — added with multi-user mode) are exempt; `/mcp` and the
+  OAuth token/registration routes are always filtered. See `src/caller_filter.py` and the README Security note.
 
 ### Changed
+- **BREAKING: `X-Forwarded-For` is trusted only from loopback and `MCP_HTTP_TRUSTED_PROXIES`**
+  (security review S-04). The old rule believed *any* private peer — but the private ranges cover
+  every LAN/VPN address and every container on a shared Docker network, so any of them could
+  satisfy `MCP_HTTP_ALLOWED_CLIENT_IPS` with one spoofed header, and the README's nginx example
+  (`$proxy_add_x_forwarded_for`) appended rather than overwrote, passing the spoofed first token
+  through. A proxy on a Docker network must now be named in `MCP_HTTP_TRUSTED_PROXIES` and should
+  overwrite the header (`proxy_set_header X-Forwarded-For $remote_addr;`). The README example and
+  `env.example` are updated accordingly.
+- **Confirmation state is v3**: the signed `requestState` now binds the OAuth subject, so one
+  user cannot consume another's approval even against the same tool and arguments. In-flight
+  tokens are invalidated by the upgrade (single-user deployments are unaffected — their state
+  was process-local anyway).
+- **The startup "tools registered" line names a third withholding reason** (`by multi_user`)
+  alongside profile and `MCP_DISABLED_TOOL_DOMAINS`.
+- **`SYNOLOGY_STATE_KEY` is deprecated** in favour of `MCP_STATE_KEY` (the name
+  `MULTI_USER_PLAN.md` documents); the old name keeps working with a warning.
 - **The usage skill is replaced by an Agent usage section in the README** — `skills/synology-nas/`
   is removed. Its tool-selection, targeting/auth, path, destructive-confirmation and Container
   Manager rules now live in the README's "Agent usage" section, and the most important ones are in
@@ -24,6 +58,16 @@
   call over fan-out, `delete` states the confirmation/trash contract, and
   `synology_container_registry_download` documents the GHCR flow. `synology_list_nas` now names the
   real settings path (`~/.config/synology-mcp/settings.json`) instead of `secrets.json`.
+
+### Fixed
+- **Live session IDs no longer leak through File Station / Download Station errors** (security
+  review S-03). Those two domains have their own request stacks that bypassed the shared
+  client's `scrub_secrets`, and two generic sinks rendered exception text verbatim — a routine
+  NAS outage could write a live `_sid` into the client's transcript and the audit trail. All
+  four paths scrub now, pinned by tests.
+- **README no longer claims "RSA encrypted password transmission"** (security review S-17): no
+  RSA code exists in this project; credentials travel in POST bodies over whatever TLS
+  verification allows. The feature list now describes the protections that are real.
 
 ## [1.10.0] - 2026-12-07
 

@@ -63,6 +63,12 @@ RUN mkdir -p logs
 
 # Create non-root user for security
 RUN useradd -m -u 1000 mcpuser && chown -R mcpuser:mcpuser /app
+# Pre-create the multi-user state directory with container ownership: Docker
+# initialises a named volume from the image's directory (ownership included)
+# and creates MISSING mount points as root — which the unprivileged runtime
+# user could not write, failing the mode's startup. See
+# docker-compose.multiuser.yml.
+RUN mkdir -p /home/mcpuser/.local/state/synology-mcp && chown -R mcpuser:mcpuser /home/mcpuser/.local
 USER mcpuser
 
 # Set environment variables for MCP

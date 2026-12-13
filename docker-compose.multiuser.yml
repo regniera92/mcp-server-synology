@@ -1,0 +1,91 @@
+# Multi-user deployment (OAuth 2.1): one shared instance, many humans.
+#
+# Each user signs in with their OWN DSM account through Open Web UI (or any
+# MCP 2026 client with OAuth 2.1 + DCR + PKCE); every tool call then runs in
+# that caller's DSM session, and the audit trail attributes it. See the
+# README "Multi-user mode" section.
+#
+# Usage:
+#   1. Prepare ~/.config/synology-mcp/settings.json with the FLEET only —
+#      host/url, verify_ssl, write paths per NAS. NO passwords: per-NAS
+#      credential entries are ignored in this mode (accounts come from the
+#      browser sign-in). The file keeps its 0600 permissions.
+#   2. Set MCP_PUBLIC_URL below to the HTTPS URL your reverse proxy serves.
+#   3. docker compose -f docker-compose.multiuser.yml up -d --build
+#   4. Reverse proxy -> http://127.0.0.1:8765, TLS termination, and:
+#        proxy_set_header Host $host;
+#        proxy_set_header X-Forwarded-For $remote_addr;   # OVERWRITE, never
+#                                                         # $proxy_add_x_forwarded_for
+#
+# Security notes:
+#   - /mcp is OAuth-protected: unauthenticated callers get 401. The login
+#     pages are public by design and carry no authority without a
+#     server-issued transaction.
+#   - The port is published on LOOPBACK ONLY: the reverse proxy is the only
+#     way in. Keep it that way.
+#   - Supply MCP_STATE_KEY from a secret manager. Without it the Fernet key
+#     is generated into the state volume beside the ciphertext (0600, dir
+#     0700) — better than nothing, worse than an external key.
+#   - MCP_STORE_PASSWORDS stays OFF (the default): after a restart each user
+#     re-authenticates (their OAuth session survives; the stored DSM password
+#     does not). Opt in only with a protected state volume + MCP_STATE_KEY.
+#   - Destructive tools need the client to answer the MCP 2026-07-28
+#     confirmation form. Verify your Open Web UI version does; if it cannot,
+#     those calls fail closed (the safe outcome) — do NOT set MCP_CONFIRM=off.
+
+services:
+  synology-mcp-multiuser:
+    build: .
+    container_name: synology-mcp-multiuser
+    command: ["python", "main.py"]
+    environment:
+      - MCP_HTTP=true
+      - MCP_HTTP_HOST=0.0.0.0
+      - MCP_HTTP_PORT=8765
+      - MCP_HTTP_PATH=/mcp
+      - MCP_MULTI_USER=true
+      # The HTTPS URL clients reach (OAuth issuer + login pages). Plain
+      # http:// is accepted for localhost only.
+      - MCP_PUBLIC_URL=https://synology-mcp.example.com
+      # Host/Origin allow-list defaults derive from MCP_PUBLIC_URL; set them
+      # explicitly when the proxy forwards something else (e.g. an internal
+      # Host), or when callers send an Origin header:
+      # - MCP_HTTP_ALLOWED_HOSTS=synology-mcp.example.com
+      # - MCP_HTTP_ALLOWED_ORIGINS=https://openwebui.example.com
+      # Pin the callers (the Open Web UI backend / the proxy) by address:
+      # - MCP_HTTP_ALLOWED_CLIENT_IPS=172.18.0.0/16
+      # Proxies whose X-Forwarded-For you believe when NOT on loopback:
+      # - MCP_HTTP_TRUSTED_PROXIES=172.18.0.5/32
+      - XDG_CONFIG_HOME=/home/mcpuser/.config
+      - VERIFY_SSL=true
+      - DEBUG=false
+      - LOG_LEVEL=INFO
+      - ENABLE_XIAOZHI=false
+      # From your secret manager — preferred over the generated key file:
+      # - MCP_STATE_KEY=
+      # Opt in (with MCP_STATE_KEY) to survive restarts without re-login:
+      # - MCP_STORE_PASSWORDS=false
+    ports:
+      # Loopback only: the same-host reverse proxy reaches it; the endpoint
+      # is never directly exposed to the network.
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./logs:/app/logs
+      # Encrypted state (SQLite + key). A NAMED VOLUME so the key file keeps
+      # container ownership across restarts; losing it signs everyone out.
+      - synology-mcp-state:/home/mcpuser/.local/state/synology-mcp
+      # Fleet definitions (no passwords) — read-only.
+      - ${XDG_CONFIG_HOME:-$HOME/.config}/synology-mcp:/home/mcpuser/.config/synology-mcp:ro
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  synology-mcp-state:

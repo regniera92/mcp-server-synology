@@ -1,5 +1,14 @@
 # Security Review — mcp-server-synology
 
+> **Status update (2026-12-13):** Option B of this review's verdict has been
+> implemented on the `multi-user` branch (commits `efe9a36`…): MULTI_USER_PLAN
+> phases 3–6 are wired and functional, with the §8 gating fixes landed
+> (S-03 scrubbing, S-04 trusted proxies, S-09 state layer + registry resolver,
+> S-17 docs). The findings below are kept as the point-in-time record; the
+> amendments are normative in `MULTI_USER_PLAN.md` §14. S-02's conditions
+> (proxy auth / internal-only URL for `synogenci.genci.fr`) and the OWUI
+> elicitation check remain operator-side deployment requirements.
+
 **Date:** 2026-12-13
 **Repository state:** commit `248649e` (main), package version 1.10.0, MCP SDK 2.3.0 (installed in `.venv`)
 **Scope:** privacy, security, and cautions for deploying the server for **multiple users**

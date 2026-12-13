@@ -322,6 +322,100 @@ Two details matter when placing this in front of a reverse proxy:
 - **Address resolution.** The TCP peer seen by the server is the proxy, so the real caller is read from `X-Forwarded-For` (first token) — but only when the peer is loopback, or is named in `MCP_HTTP_TRUSTED_PROXIES` (comma-separated IPs/CIDRs). An `X-Forwarded-For` from any other peer is ignored — including other private/LAN addresses: the private ranges cover every device on the LAN/VPN and every container on a shared Docker network, and each of them could otherwise spoof its way into the allow-list with a single header. A trusted proxy should **overwrite** the header unconditionally (`proxy_set_header X-Forwarded-For $remote_addr` in nginx); appending to a client-supplied header (`$proxy_add_x_forwarded_for`) leaves a spoofed first token in place. Keep the port loopback-only (the compose default), or run the server behind a proxy that overwrites the header; otherwise a directly-reachable endpoint lets a client present any peer address it can control.
 - **Exempt routes.** `/login`, `/relogin`, `/authorize` and `/health` are not IP-filtered: users sign in from their own browsers, whose addresses are not the fixed caller this setting pins, and those routes carry no authority without a transaction the server itself issued. The authoritative endpoints — `/mcp`, and the OAuth token/registration routes — are always filtered.
 
+## 👥 Multi-user mode (Open Web UI)
+
+One shared instance serving **multiple humans**, each signing in with **their own DSM
+account**. This completes `MULTI_USER_PLAN.md` (phases 3–6, plus the security-review
+hardening recorded in `SECURITY_REVIEW.md` §8); the single-user modes above stay the
+default and behave identically when the mode is off.
+
+Turn it on with `MCP_MULTI_USER=true` (or `server.multi_user.enabled: true` in
+settings.json). The mode **refuses to start** on any misconfiguration — no HTTP
+transport, no `MCP_PUBLIC_URL`, empty NAS fleet, stdio, or the Xiaozhi bridge —
+rather than silently falling back to a shared session.
+
+### How it works
+
+- The server becomes an **OAuth 2.1 authorization server**: Open Web UI (any MCP 2026
+  client with DCR + PKCE + RFC 8707) registers itself dynamically, sends the user's
+  browser to `/login`, and exchanges the code for tokens.
+- `/login` is a DSM sign-in form: the account is validated against **every configured
+  NAS** (at least one must accept it); per-NAS trusted-device tokens are stored
+  encrypted, and a DSM 403 re-prompts for the one-time code only.
+- Every tool call runs **in that caller's own DSM session** — DSM's per-account ACLs
+  are the rights engine. There is no shared fallback session; a caller without a valid
+  signed-in record gets `reauth_required` pointing at `/relogin`.
+- The **audit trail attributes** every record (`"subject": "<dsm-username>"`), and the
+  destructive-confirmation state is bound to the subject: one user cannot redeem
+  another's approval.
+- Tool targets are restricted to the **configured fleet** (D4): a `base_url` that does
+  not match a NAS in settings.json is refused `unknown_nas` — the server never dials an
+  arbitrary URL on a caller's behalf.
+
+### Configuration
+
+| Env | Default | Meaning |
+|---|---|---|
+| `MCP_MULTI_USER` | `false` | turn the mode on |
+| `MCP_PUBLIC_URL` | — | required; HTTPS URL clients reach (issuer + login base); plain HTTP only for localhost |
+| `MCP_STATE_DIR` | `~/.local/state/synology-mcp` | encrypted SQLite + key file location (mount it in Docker!) |
+| `MCP_STATE_KEY` | generated `0600` key file | Fernet key from outside; strongly preferred |
+| `MCP_STORE_PASSWORDS` | `false` | store each user's DSM password (encrypted) for silent re-login after a restart. With the generated key the ciphertext sits beside the key — opt in only with `MCP_STATE_KEY` from a secret manager, and expect a loud startup warning otherwise |
+| `MCP_ACCESS_TOKEN_TTL` | `3600` | access-token lifetime (seconds) |
+| `MCP_REFRESH_TOKEN_TTL` | `2592000` | refresh-token lifetime (seconds); tokens expire and rotate |
+
+settings.json supplies the **fleet only** — `host`/`url`, `verify_ssl`, write paths.
+Per-NAS `password`/`password_env`/`otp_code`/`device_id` entries are **ignored** in this
+mode (a warning says so): accounts come from the browser sign-in. With the default
+`MCP_STORE_PASSWORDS=false`, a restart asks each user to sign in again (their OAuth
+session survives; the DSM session does not).
+
+### What is withheld in this mode
+
+- `synology_login` / `synology_logout` — authentication **is** the browser flow; a
+  password in a tool argument is exactly what the mode removes.
+- The whole `users` domain — `synology_create_user`/`synology_set_user` take passwords
+  as tool arguments, so no password can travel through chat.
+
+### Limitations (accepted, documented in the plan)
+
+- One DSM account set per person across the fleet (D2): if you need different usernames
+  per NAS, run two deployments.
+- No per-user **tool policy**: profiles, disabled domains and write roots stay global;
+  what scopes a user's actions is their DSM account's permissions (DSM answers error 105
+  otherwise).
+- The Xiaozhi bridge stays single-user (no request subject to attribute calls to).
+
+### Deployment
+
+Use `docker-compose.multiuser.yml`: loopback publish (`127.0.0.1:8765`), a named volume
+for the state directory, `no-new-privileges` + `cap_drop: ALL`. Put a TLS-terminating
+reverse proxy in front (DSM Login Portal → Reverse Proxy, Nginx, Caddy…), and:
+
+- forward the public `Host` (or set `MCP_HTTP_ALLOWED_HOSTS`; the defaults derive from
+  `MCP_PUBLIC_URL`),
+- **overwrite** `X-Forwarded-For` (`proxy_set_header X-Forwarded-For $remote_addr;` —
+  never `$proxy_add_x_forwarded_for`), and name the proxy in `MCP_HTTP_TRUSTED_PROXIES`
+  when it is not on loopback,
+- pin the Open Web UI backend with `MCP_HTTP_ALLOWED_CLIENT_IPS`.
+
+Unlike the plain HTTP mode above, `/mcp` is now OAuth-protected: an unauthenticated
+caller gets `401`. The login pages are public by design and carry no authority without
+a server-issued transaction.
+
+### Connecting Open Web UI
+
+Admin → External Tools → add the MCP server: URL `https://<your-host>/mcp`, auth type
+**OAuth 2.1** (Open Web UI performs DCR + PKCE + the resource indicator). Per-group
+`access_grants` decide who may use it. Keep `ENABLE_FORWARD_USER_INFO_HEADERS` **off** —
+the server neither needs nor reads it.
+
+> **Verify elicitation support.** Destructive tools require the MCP 2026-07-28
+> confirmation form (see "Destructive calls need confirmation" above). If your Open Web
+> UI version cannot answer inline forms, those calls fail closed — which is the safe
+> outcome. Do not "fix" it with `MCP_CONFIRM=off`; use `MCP_TOOL_PROFILE` or DSM
+> privileges instead.
+
 ## 🌟 Xiaozhi Integration
 
 **New unified architecture supports both clients simultaneously!**

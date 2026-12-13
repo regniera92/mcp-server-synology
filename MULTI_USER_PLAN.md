@@ -1,7 +1,10 @@
 # Multi-user mode (OAuth 2.1) — implementation plan
 
-Status: proposed, not started. Baseline at time of writing: `mcp>=2.2.0` stack,
-946 unit tests passing (11 skipped, 39 deselected: `real_nas`/`destructive`/`slow`).
+Status: **implemented** (2026-12-13). Phases 1–2 landed as commits `41d0949` /
+`248649e`; phases 3–6 plus the SECURITY_REVIEW.md §8 gating fixes landed after.
+Deviations from the original plan are recorded in §14 (Amendments) — read that
+section before trusting §5/§7/§12 verbatim. Baseline at time of writing: `mcp>=2.2.0`
+stack, 946 unit tests passing (11 skipped, 39 deselected: `real_nas`/`destructive`/`slow`).
 
 Companion reading: the privacy inspection that motivated this plan (single-tenant
 sessions, no caller attribution, no endpoint auth) and the sibling zimbra-mcp
@@ -289,9 +292,10 @@ Add `cryptography>=44`. (Docker picks it up via `pip install .`.)
 | `MCP_MULTI_USER` | `enabled` | `false` | enable multi-user HTTP mode |
 | `MCP_PUBLIC_URL` | `public_url` | — | required; issuer + login/relogin base |
 | `MCP_STATE_DIR` | `state_dir` | `$XDG_STATE_HOME/synology-mcp` | SQLite + key location |
-| `MCP_STATE_KEY` | — | generated 0600 file | Fernet key (env only, like zimbra) |
-| `MCP_STORE_PASSWORDS` | `store_passwords` | `true` | encrypt+store passwords for silent reauth |
+| `MCP_STATE_KEY` | — | generated 0600 file | Fernet key (env only, like zimbra). `SYNOLOGY_STATE_KEY` is a deprecated alias (§14.3) |
+| `MCP_STORE_PASSWORDS` | `store_passwords` | **`false`** (amended, §14.1) | encrypt+store passwords for silent reauth |
 | `MCP_ACCESS_TOKEN_TTL` | `access_token_ttl` | `3600` | access token lifetime (s) |
+| `MCP_REFRESH_TOKEN_TTL` | `refresh_token_ttl` | `2592000` (30 d) | refresh token lifetime (s); §14.2 |
 
 `env.example` + README ("Multi-user mode (OpenWebUI)") + CHANGELOG entry ship
 with the last phase. New compose example `docker-compose.multiuser.yml`:
@@ -380,3 +384,73 @@ keep their exempt paths stable (they are the `EXEMPT_PATHS` set), and the
 `/token` + `/register` routes the SDK creates for the provider are filtered
 automatically. `MCP_HTTP_ALLOWED_ORIGINS`/`_HOSTS` (DNS-rebinding protection,
 `/mcp` only) remain the URL-based half; the IP list is the address-based half.
+
+## 14. Amendments (security review, 2026-12-13)
+
+The implementation deviates from the plan text above where `SECURITY_REVIEW.md`
+required it. These amendments are normative; the sections they touch are marked.
+
+1. **`store_passwords` defaults to `false`** (amends D5 and §12 decision 1). The
+   generated Fernet key lives beside the ciphertext, so encrypting user passwords
+   under it protects against disk leaks but not against readers of the state
+   directory. With the default, a stored record carries `password: null` and a
+   restarted server asks the user to sign in again (`/relogin` or a fresh OAuth
+   login). Opting in (`MCP_STORE_PASSWORDS=true`) without `MCP_STATE_KEY` logs a
+   loud startup warning. Consequence documented in the README: silent re-login
+   after a restart requires the opt-in **and** an external key.
+2. **Refresh tokens expire** (`MCP_REFRESH_TOKEN_TTL`, default 30 days) and a
+   refresh request may not change the scopes of the original authorization
+   (`invalid_scope` otherwise). The plan stored them with `expires_at: None` —
+   forever.
+3. **`MCP_STATE_KEY` is the canonical env name** (§7 already documented it; the
+   phase-1 port used the zimbra name). `SYNOLOGY_STATE_KEY` keeps working as a
+   deprecated alias with a startup warning.
+4. **At-rest file hardening**: the state directory is forced `0700`, the key file
+   is created `0600` via `O_EXCL` (no write-then-chmod window), and the SQLite
+   database plus its WAL sidecars are chmod `0600` on every open.
+5. **`/relogin` verifies credentials before writing** (upgrades §4.5's
+   "keys on the form's username field, zimbra does the same with email"). The
+   browser has no token context, so the subject is still the form username — but
+   the stored record is rewritten only after a successful fleet login with the
+   submitted password, a wrong guess writes nothing, the error text is uniform
+   (not a username-enumeration oracle), and a double-submit CSRF cookie
+   (SameSite=Strict, HttpOnly) guards the form since there is no tx here.
+   Device tokens merge: a NAS that failed transiently keeps its known-good `did`.
+6. **Fleet-login validation sessions are logged out** best-effort after
+   `complete_login` (D6's throwaway SIDs would otherwise dangle on the NAS until
+   expiry). Failures are swallowed; the record stores device tokens, not SIDs.
+7. **`_AUTH_REGISTRY` made subject-safe** (the plan's phase 4 did not address
+   it): the module-global registry is keyed by `base_url` alone, so per-user
+   `SynologyAuth` instances for the same NAS would collide and a relogin
+   recovery could use another user's cached credentials. A resolver installed by
+   the multi-user wiring resolves the CURRENT request's subject and returns only
+   that subject's scope instance; the global registry is never consulted while
+   it is installed, and `None` fails closed. Single-user is untouched.
+8. **Phase 4 landed as property indirection, not a rewrite of ~40 sites**: the
+   per-NAS attributes on `SynologyMCPServer` are views onto the *active* scope
+   (`CURRENT_SCOPE` contextvar during multi-user dispatch, the one global scope
+   otherwise). This keeps the entire pre-existing suite passing **unmodified** —
+   the plan's own regression gate (§10 phase 4) — including the three test sites
+   that rebind `srv.sessions`.
+9. **XFF trust narrowed** (extends §13): `X-Forwarded-For` is believed only from
+   loopback or addresses in the new `MCP_HTTP_TRUSTED_PROXIES`, not from every
+   private peer — the private ranges cover the whole LAN/VPN and every container
+   on a shared Docker network, each able to spoof its way into
+   `MCP_HTTP_ALLOWED_CLIENT_IPS`. Proxies should overwrite the header.
+10. **The OAuth provider explicitly subclasses the SDK's provider protocol**,
+    and the phase-5 `AuthSettings` sets `validate_token_resource=True` (plan §6
+    invariant 8), enables DCR and revocation, and derives its DNS-rebinding
+    defaults from `MCP_PUBLIC_URL`.
+11. **Confirmation state is v3**: the signed message gains the subject line
+    (§4.6/D7 anticipated subject binding; the version bump and the
+    `subject=""` single-user path are the implementation). Audit records carry
+    `subject` only when set, keeping single-user lines byte-identical.
+12. **Shared prerequisites landed first** (SECURITY_REVIEW §8 items 4–5):
+    `scrub_secrets` at the File Station / Download Station boundaries and the two
+    generic error sinks (S-03), and the loud-failure guard for `MCP_MULTI_USER`
+    (S-01: the mode refuses stdio, Xiaozhi, and any misconfiguration instead of
+    being silently ignored).
+13. **Deployables**: `docker-compose.multiuser.yml` (loopback publish, named
+    state volume, `no-new-privileges` + `cap_drop: ALL`); the Dockerfile
+    pre-creates the state directory with container ownership so the named volume
+    initialises writable by the unprivileged user.
