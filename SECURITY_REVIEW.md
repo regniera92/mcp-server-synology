@@ -12,11 +12,14 @@
 **Date:** 2026-12-13
 **Repository state:** commit `248649e` (main), package version 1.10.0, MCP SDK 2.3.0 (installed in `.venv`)
 **Scope:** privacy, security, and cautions for deploying the server for **multiple users**
-**Planned topology (operator-supplied):**
+**Planned topology (operator-supplied, corrected 2026-12-13):**
 
 - Synology MCP server at `https://syno-mcp.genci.fr` (Streamable HTTP), **LAN/VPN only**
+- Sibling Zimbra MCP server at `https://zimbra-mcp.genci.fr` (same pattern, separate repo)
 - Open Web UI at `https://gencia.genci.fr` connecting as the MCP client, **same machine / Docker network**
+- The Synology **NAS (DSM interface)** lives at `https://synogenci.genci.fr` — it is the *fleet* target the MCP server talks to, a different hostname from the MCP endpoint. (Earlier revisions of this document conflated the two; every MCP-endpoint reference has been corrected to `syno-mcp.genci.fr`.)
 - Requirement: **multiple humans, each acting with their own Synology DSM account** (per-user rights + attribution)
+- Current work runs on a **local development stack** (localhost: Open Web UI `:8080`, zimbra-mcp `:8000`, synology-mcp `:8766`); the production URLs above are the deployment targets, not in use yet.
 
 ## Methodology
 
