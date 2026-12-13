@@ -79,17 +79,19 @@ class TestLoadOrCreateEncryption:
         assert not (tmp_path / "state" / "key").exists()
         assert encryption.decrypt(encryption.encrypt("x")) == "x"
 
-    def test_legacy_env_key_still_accepted(self, tmp_path, monkeypatch):
+    def test_legacy_env_key_still_accepted(self, tmp_path, monkeypatch, caplog):
         """SYNOLOGY_STATE_KEY is the deprecated alias kept for zimbra parity;
         MCP_STATE_KEY (MULTI_USER_PLAN §7) is the documented name."""
         key = Fernet.generate_key().decode()
         monkeypatch.setenv("SYNOLOGY_STATE_KEY", key)
         monkeypatch.delenv("MCP_STATE_KEY", raising=False)
 
-        encryption = load_or_create_encryption(tmp_path / "state")
+        with caplog.at_level("WARNING", logger="multiuser.crypto"):
+            encryption = load_or_create_encryption(tmp_path / "state")
 
         assert not (tmp_path / "state" / "key").exists()
         assert encryption.decrypt(encryption.encrypt("x")) == "x"
+        assert "deprecated" in caplog.text
 
     def test_mcp_state_key_wins_over_legacy_alias(self, tmp_path, monkeypatch):
         primary = Fernet.generate_key().decode()

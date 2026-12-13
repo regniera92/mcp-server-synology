@@ -16,10 +16,13 @@ and the key file is created 0600 from the start (O_EXCL + mode, never
 write-then-chmod, so the secret never exists with looser permissions).
 """
 
+import logging
 import os
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
+
+logger = logging.getLogger(__name__)
 
 _KEY_ENV = "MCP_STATE_KEY"
 _LEGACY_KEY_ENV = "SYNOLOGY_STATE_KEY"  # deprecated alias, kept for zimbra parity
@@ -55,7 +58,17 @@ class StateEncryption:
 
 def _environment_key() -> str | None:
     """MCP_STATE_KEY wins; the legacy SYNOLOGY_STATE_KEY is a documented alias."""
-    return os.getenv(_KEY_ENV) or os.getenv(_LEGACY_KEY_ENV)
+    key = os.getenv(_KEY_ENV)
+    if key:
+        return key
+    legacy = os.getenv(_LEGACY_KEY_ENV)
+    if legacy:
+        logger.warning(
+            "%s is deprecated; rename it to %s (MULTI_USER_PLAN §7).",
+            _LEGACY_KEY_ENV,
+            _KEY_ENV,
+        )
+    return legacy
 
 
 def load_or_create_encryption(state_dir: Path, env_key: str | None = None) -> StateEncryption:
