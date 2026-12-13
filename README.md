@@ -282,7 +282,10 @@ location / {
     proxy_http_version 1.1;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # Overwrite, never append ($proxy_add_x_forwarded_for would pass a
+    # client-spoofed first token through to the IP allow-list — see the
+    # Security section and MCP_HTTP_TRUSTED_PROXIES).
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Forwarded-Proto $scheme;
     # Responses may stream as long-lived text/event-stream
     proxy_buffering off;
@@ -1037,7 +1040,7 @@ paths under `/homes`, DSM's home-folder share.)
 - ✅ **Unified Entry Point** - Single `main.py` supports both stdio and WebSocket clients
 - ✅ **Environment Controlled** - Switch modes via `ENABLE_XIAOZHI` environment variable
 - ✅ **Multi-Client Support** - Simultaneous Claude/Cursor + Xiaozhi access
-- ✅ **Secure Authentication** - RSA encrypted password transmission
+- ✅ **Secure Authentication** - Credentials travel in POST bodies (never URLs), login refuses redirects that could replay them, `settings.json` is permission-checked before it loads, 2FA/device tokens supported
 - ✅ **Session Management** - Persistent sessions across multiple NAS devices  
 - ✅ **Complete File Operations** - Create, delete, list, search, rename, move files with detailed metadata
 - ✅ **Directory Management** - Recursive directory operations with safety checks
