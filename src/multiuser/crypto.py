@@ -79,11 +79,13 @@ def load_or_create_encryption(state_dir: Path, env_key: str | None = None) -> St
     explicit key (argument or environment) always takes precedence.
     """
     key = env_key if env_key is not None else _environment_key()
-    if key:
-        return StateEncryption(key)
-
+    # The state directory must exist whatever the key's source: the caller
+    # opens the SQLite store inside it right after this returns (a live-start
+    # smoke test caught the env-key path skipping the mkdir).
     state_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(state_dir, 0o700)
+    if key:
+        return StateEncryption(key)
     key_file = state_dir / "key"
     if key_file.exists():
         return StateEncryption(key_file.read_text().strip())

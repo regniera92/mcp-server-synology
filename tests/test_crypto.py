@@ -121,6 +121,20 @@ class TestLoadOrCreateEncryption:
         with pytest.raises(ValueError, match="Invalid encryption key"):
             load_or_create_encryption(Path(tmp_path) / "state")
 
+    def test_env_key_still_creates_the_state_dir(self, tmp_path, monkeypatch):
+        """Regression (live-start smoke): the state directory must exist
+        whatever the key's source — the caller opens SQLite inside it next."""
+        key = Fernet.generate_key().decode()
+        state_dir = tmp_path / "state"
+        assert not state_dir.exists()
+
+        encryption = load_or_create_encryption(state_dir, env_key=key)
+
+        assert state_dir.is_dir()
+        assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+        assert encryption.decrypt(encryption.encrypt("x")) == "x"
+        assert not (state_dir / "key").exists()  # the key came from outside
+
     def test_invalid_key_file_raises(self, tmp_path, monkeypatch):
         monkeypatch.delenv("MCP_STATE_KEY", raising=False)
         monkeypatch.delenv("SYNOLOGY_STATE_KEY", raising=False)
