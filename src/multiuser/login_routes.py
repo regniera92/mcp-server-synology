@@ -1,0 +1,377 @@
+"""Browser sign-in routes for multi-user mode (MULTI_USER_PLAN phase 3).
+
+Three Starlette routes, registered only in multi-user mode via
+`custom_starlette_routes`:
+
+* `GET/POST /login?tx=` — the DSM login page Open Web UI hands the browser
+  over to. The `tx` + hidden `csrf` pair comes from the OAuth transaction the
+  provider minted at `/authorize`; `consume_transaction` validates both
+  (constant-time) and only `complete_login` burns it. The submitted account is
+  tried against **every configured NAS** (D6, concurrently in worker threads);
+  at least one success is required, per-NAS results (trusted-device `did`s,
+  failure codes) are stored in the record, and DSM 403 re-prompts the OTP
+  field only. On success the browser is redirected with the authorization
+  code — credentials never travel in a URL, and the throwaway sessions the
+  validation created are logged out best-effort afterwards so no dangling DSM
+  sessions linger.
+* `GET/POST /relogin` — the page `ReauthRequiredError` messages point at.
+  There is no token context in a browser, so the subject is the form's
+  username (D2: lowercased DSM account name) — but the stored record is only
+  ever rewritten **after** those credentials are verified against the fleet,
+  so posting to /relogin grants nothing beyond what knowing the password
+  already grants, and a wrong guess writes nothing. A double-submit CSRF
+  cookie guards the form (there is no tx here). Errors are uniform: the page
+  is not a username-enumeration oracle.
+* `GET /health` — liveness probe.
+
+Every response carries `Cache-Control: no-store`; every dynamic value goes
+through `html.escape`. No new dependencies: Starlette (already required by the
+MCP SDK) plus the standard library.
+
+Credentials travel browser → this server → DSM `auth.cgi` POST body only.
+They are never logged, never echoed into a response, never placed in a
+redirect URL.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import secrets
+from typing import Any, Callable, Optional
+from urllib.parse import parse_qsl, urlencode
+
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.routing import Route
+
+from multiuser.oauth_provider import SynologyOAuthProvider
+from multiuser.settings import MultiUserSettings
+from multiuser.user_sessions import UserSessionRegistry
+from utils.synology_api import scrub_secrets
+
+# The double-submit cookie for /relogin (there is no OAuth transaction there).
+# SameSite=Strict means a cross-site form post never carries the cookie, so
+# the hidden form field (which an attacker's page cannot read) must match.
+_RELOGIN_COOKIE = "synology_mcp_relogin_csrf"
+
+_NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+_PAGE_CSS = (
+    "body{font-family:system-ui,sans-serif;background:#f5f6f8;color:#222;"
+    "display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0}"
+    "main{background:#fff;padding:2rem 2.5rem;border-radius:10px;box-shadow:0 2px 12px rgba(0,0,0,.08);"
+    "max-width:26rem;width:100%}"
+    "h1{font-size:1.2rem;margin-top:0}"
+    "label{display:block;margin:.8rem 0 .2rem;font-weight:600;font-size:.9rem}"
+    "input{width:100%;padding:.5rem;box-sizing:border-box;border:1px solid #ccc;border-radius:6px}"
+    "button{margin-top:1.2rem;width:100%;padding:.6rem;border:0;border-radius:6px;"
+    "background:#2563eb;color:#fff;font-weight:600;cursor:pointer}"
+    ".error{background:#fee2e2;color:#991b1b;padding:.6rem;border-radius:6px;font-size:.9rem}"
+    ".note{color:#666;font-size:.85rem}"
+)
+
+
+def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
+    document = (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        f"<title>{html.escape(title)}</title><style>{_PAGE_CSS}</style></head>"
+        f"<body><main>{body}</main></body></html>"
+    )
+    return HTMLResponse(document, status_code=status, headers=dict(_NO_STORE))
+
+
+def _login_form(
+    *,
+    action: str,
+    tx: str = "",
+    csrf: str = "",
+    error: str = "",
+    otp: bool = False,
+) -> str:
+    """The sign-in form. Every dynamic value is escaped; credentials are never
+    echoed back into the fields."""
+    error_html = f'<p class="error">{html.escape(error)}</p>' if error else ""
+    otp_html = (
+        '<label for="otp_code">One-time code (2FA)</label>'
+        '<input id="otp_code" name="otp_code" inputmode="numeric" autocomplete="one-time-code" '
+        'placeholder="123456">'
+        if otp
+        else ""
+    )
+    hidden = ""
+    if tx:
+        hidden += f'<input type="hidden" name="tx" value="{html.escape(tx)}">'
+    if csrf:
+        hidden += f'<input type="hidden" name="csrf" value="{html.escape(csrf)}">'
+    return (
+        f'<h1>Synology sign-in</h1>{error_html}'
+        f'<form method="post" action="{html.escape(action)}">{hidden}'
+        '<label for="username">Username</label>'
+        '<input id="username" name="username" autocomplete="username" required>'
+        '<label for="password">Password</label>'
+        '<input id="password" name="password" type="password" autocomplete="current-password" required>'
+        f"{otp_html}"
+        "<button type=\"submit\">Sign in</button></form>"
+        '<p class="note">Credentials go only to your Synology NAS. Never share them in chat.</p>'
+    )
+
+
+def _expired_page() -> HTMLResponse:
+    return _page(
+        "Sign-in session expired",
+        '<h1>Sign-in session expired</h1>'
+        '<p class="error">This sign-in link is unknown or has expired. '
+        "Start again from Open Web UI.</p>",
+        status=400,
+    )
+
+
+async def _fleet_login(
+    auth_factory: Callable[..., Any],
+    fleet: dict[str, dict],
+    username: str,
+    password: str,
+    otp_code: Optional[str],
+) -> tuple[dict[str, Any], bool, bool, dict[str, Any]]:
+    """Try the account against every configured NAS (D6).
+
+    Returns `(per_nas, any_ok, otp_needed, auths)`. `per_nas` maps every NAS
+    name to `{"device_id": ..., "last_error": ...}` so failed NASes are
+    surfaced by name (D2) instead of vanishing. `auths` holds the instances
+    for the best-effort logout of the sessions validation created.
+    """
+    auths: dict[str, Any] = {}
+
+    async def one(name: str, cfg: dict) -> tuple[str, dict]:
+        try:
+            auth = auth_factory(cfg["base_url"], cfg.get("verify_ssl", False))
+            auths[name] = auth
+            result = await asyncio.to_thread(auth.login, username, password, otp_code, None)
+            if not isinstance(result, dict):
+                raise TypeError("login did not return a dict")
+            return name, result
+        except Exception as exc:  # a dead NAS must not sink the whole login
+            return name, {
+                "success": False,
+                "error": {"code": "unreachable", "message": scrub_secrets(type(exc).__name__)},
+            }
+
+    results = await asyncio.gather(*(one(name, cfg) for name, cfg in fleet.items()))
+
+    per_nas: dict[str, Any] = {}
+    any_ok = False
+    otp_needed = False
+    for name, result in results:
+        cfg = fleet.get(name) or {}
+        if result.get("success"):
+            any_ok = True
+            data = result.get("data") or {}
+            auth = auths.get(name)
+            # DSM names the trusted-device field differently per API version
+            # (v7 -> device_id, v6/v3 -> did; see mcp_server._handle_login).
+            did = data.get("device_id") or data.get("did") or getattr(auth, "current_device_id", None)
+            per_nas[name] = {"device_id": did, "last_error": None}
+        else:
+            code = (result.get("error") or {}).get("code", "unknown")
+            if str(code) == "403":
+                otp_needed = True  # DSM 2FA required: re-prompt the OTP field only
+            per_nas[name] = {"device_id": None, "last_error": f"DSM error code {code}"}
+    return per_nas, any_ok, otp_needed, auths
+
+
+async def _logout_validation_sessions(auths: dict[str, Any], ok_names: set[str]) -> None:
+    """Best effort: the SIDs created by the fleet login are throwaway (the
+    record stores device tokens, not SIDs); leaving them open would strand
+    sessions on the NAS until they expire. A dead NAS must never fail the
+    sign-in."""
+    for name, auth in auths.items():
+        if name not in ok_names:
+            continue
+        try:
+            await asyncio.to_thread(auth.logout)
+        except Exception as exc:
+            pass  # best effort by design
+
+
+def _merge_per_nas(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Merge a fresh fleet login into the stored record.
+
+    A NAS that succeeded keeps its fresh entry (its `did` when DSM echoed or
+    the auth instance carried one, else the previously stored one). A NAS
+    that failed this time — e.g. transiently unreachable — keeps its
+    known-good `did` and records the fresh error, so one outage does not
+    destroy a trusted-device token.
+    """
+    merged: dict[str, Any] = {}
+    for name in set(old) | set(new):
+        previous = old.get(name) if isinstance(old.get(name), dict) else {}
+        fresh = new.get(name) if isinstance(new.get(name), dict) else {}
+        if fresh.get("last_error") is None:
+            merged[name] = {
+                "device_id": fresh.get("device_id") or previous.get("device_id"),
+                "last_error": None,
+            }
+        else:
+            merged[name] = {
+                "device_id": previous.get("device_id"),
+                "last_error": fresh.get("last_error"),
+            }
+    return merged
+
+
+def build_login_routes(
+    provider: SynologyOAuthProvider,
+    registry: UserSessionRegistry,
+    settings: MultiUserSettings,
+    fleet: dict[str, dict],
+    auth_factory: Optional[Callable[..., Any]] = None,
+) -> list[Route]:
+    """Build the /login, /relogin and /health routes.
+
+    `fleet` is `config.nas_configs` (name -> entry with `base_url`,
+    `verify_ssl`, ...). `auth_factory(base_url, verify_ssl)` defaults to
+    `SynologyAuth`; tests inject a fake.
+    """
+    if auth_factory is None:
+        from auth.synology_auth import SynologyAuth
+
+        def auth_factory(base_url: str, verify_ssl: bool) -> SynologyAuth:  # noqa: D401
+            return SynologyAuth(base_url, verify_ssl=verify_ssl)
+
+    async def login(request: Request) -> Response:
+        if request.method == "GET":
+            tx = request.query_params.get("tx", "")
+            transaction = provider.get_transaction(tx) if tx else None
+            if transaction is None:
+                return _expired_page()
+            return _page(
+                "Synology sign-in",
+                _login_form(action="/login", tx=transaction.tx, csrf=transaction.csrf),
+            )
+
+        form = {key: value for key, value in parse_qsl((await request.body()).decode("utf-8", "replace"))}
+        tx = form.get("tx", "")
+        csrf = form.get("csrf", "")
+        try:
+            transaction = provider.consume_transaction(tx, csrf)
+        except ValueError:
+            return _expired_page()
+
+        username = (form.get("username") or "").strip()
+        password = form.get("password") or ""
+        otp_code = (form.get("otp_code") or "").strip() or None
+        if not username or not password:
+            return _page(
+                "Synology sign-in",
+                _login_form(
+                    action="/login",
+                    tx=transaction.tx,
+                    csrf=transaction.csrf,
+                    error="Username and password are required.",
+                ),
+            )
+
+        per_nas, any_ok, otp_needed, auths = await _fleet_login(
+            auth_factory, fleet, username, password, otp_code
+        )
+        if not any_ok:
+            return _page(
+                "Synology sign-in",
+                _login_form(
+                    action="/login",
+                    tx=transaction.tx,
+                    csrf=transaction.csrf,
+                    error="No configured Synology accepted these credentials."
+                    + (" Your account requires a one-time code." if otp_needed else ""),
+                    otp=otp_needed,
+                ),
+            )
+
+        redirect = await provider.complete_login(
+            transaction,
+            username,
+            password if settings.store_passwords else None,
+            per_nas,
+        )
+        await _logout_validation_sessions(auths, {name for name, e in per_nas.items() if e["last_error"] is None})
+        return RedirectResponse(redirect, status_code=302, headers=dict(_NO_STORE))
+
+    async def relogin(request: Request) -> Response:
+        if request.method == "GET":
+            csrf = secrets.token_urlsafe(32)
+            body = _login_form(action="/relogin", csrf=csrf)
+            response = _page("Re-authenticate", body)
+            response.set_cookie(
+                _RELOGIN_COOKIE,
+                csrf,
+                max_age=600,
+                httponly=True,
+                samesite="strict",
+                path="/",
+            )
+            return response
+
+        raw = (await request.body()).decode("utf-8", "replace")
+        form = dict(parse_qsl(raw))
+        submitted = form.get("csrf", "")
+        cookie = request.cookies.get(_RELOGIN_COOKIE, "")
+        if not submitted or not cookie or not secrets.compare_digest(cookie, submitted):
+            return _page(
+                "Re-authenticate",
+                '<h1>Re-authenticate</h1><p class="error">Form expired or invalid; '
+                "reload /relogin and try again.</p>",
+                status=400,
+            )
+
+        username = (form.get("username") or "").strip()
+        password = form.get("password") or ""
+        otp_code = (form.get("otp_code") or "").strip() or None
+        failure = (
+            '<h1>Re-authenticate</h1>'
+            '<p class="error">These credentials were not accepted by any configured '
+            "Synology. Nothing was stored.</p>"
+        )
+        if not username or not password:
+            return _page("Re-authenticate", failure + _login_form(action="/relogin", csrf=cookie), status=400)
+
+        per_nas, any_ok, otp_needed, auths = await _fleet_login(
+            auth_factory, fleet, username, password, otp_code
+        )
+        if not any_ok:
+            # Uniform error text: /relogin is unauthenticated and must not
+            # become a username-enumeration oracle. The OTP re-prompt is the
+            # one exception — it only appears when DSM itself asked for 2FA.
+            body = failure + _login_form(action="/relogin", csrf=cookie, otp=otp_needed)
+            return _page("Re-authenticate", body)
+
+        subject = username.lower()
+        try:
+            old_record = registry.credentials_for(subject)
+            old_per_nas = old_record[2]
+        except Exception:
+            old_per_nas = {}  # no stored record yet: nothing to merge
+        registry.save_login(
+            subject,
+            username,
+            password if settings.store_passwords else None,
+            _merge_per_nas(old_per_nas, per_nas),
+        )
+        await _logout_validation_sessions(
+            auths, {name for name, e in per_nas.items() if e["last_error"] is None}
+        )
+        return _page(
+            "Re-authenticated",
+            "<h1>Credentials updated</h1>"
+            '<p class="note">You can return to Open Web UI and retry your last request.</p>',
+        )
+
+    async def health(request: Request) -> Response:
+        return JSONResponse({"status": "ok"}, headers=dict(_NO_STORE))
+
+    return [
+        Route("/login", endpoint=login, methods=["GET", "POST"]),
+        Route("/relogin", endpoint=relogin, methods=["GET", "POST"]),
+        Route("/health", endpoint=health, methods=["GET"]),
+    ]
