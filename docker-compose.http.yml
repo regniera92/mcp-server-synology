@@ -42,8 +42,12 @@ services:
       # - MCP_HTTP_ALLOWED_ORIGINS=https://synology-mcp.example.com
       # Pin the callers by source address (IP or CIDR, comma-separated).
       # Uncomment and set to the reverse proxy's address for this deployment;
-      # empty leaves the endpoint open to anyone who can reach the port:
+      # empty leaves the endpoint open to anyone who can reach the port.
+      # X-Forwarded-For is believed from loopback only unless the proxy is
+      # named in MCP_HTTP_TRUSTED_PROXIES; the proxy should overwrite the
+      # header (proxy_set_header X-Forwarded-For $remote_addr), not append.
       # - MCP_HTTP_ALLOWED_CLIENT_IPS=127.0.0.1
+      # - MCP_HTTP_TRUSTED_PROXIES=172.18.0.0/16
       - XDG_CONFIG_HOME=/home/mcpuser/.config
       # Required: Synology NAS connection
       - SYNOLOGY_URL=https://your-nas.example.com:5001

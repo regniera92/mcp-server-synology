@@ -62,8 +62,8 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def _filtered(allowed, **kwargs):
-    app = CallerFilter(_ok_app, allowed)
+def _filtered(allowed, trusted_proxies=(), **kwargs):
+    app = CallerFilter(_ok_app, allowed, trusted_proxies=trusted_proxies)
     return _run(_call(app, **kwargs))
 
 
@@ -142,13 +142,40 @@ class TestForwardedFor:
         status, _ = _filtered(["93.184.216.34"], client=("93.184.216.34", 1234))
         assert status == 200
 
-    def test_docker_network_peer_xff_trusted(self):
+    def test_docker_network_peer_xff_not_trusted_by_default(self):
+        # SECURITY_REVIEW S-04: the private ranges cover every container on a
+        # shared Docker network, so a private peer's XFF is not believed
+        # unless it is named in MCP_HTTP_TRUSTED_PROXIES.
         status, _ = _filtered(
             ["10.0.0.5"],
             headers=[("X-Forwarded-For", "10.0.0.5")],
             client=("172.18.0.2", 1234),
         )
+        assert status == 403
+
+    def test_docker_network_peer_xff_trusted_when_configured(self):
+        status, _ = _filtered(
+            ["10.0.0.5"],
+            trusted_proxies=["172.18.0.0/16"],
+            headers=[("X-Forwarded-For", "10.0.0.5")],
+            client=("172.18.0.2", 1234),
+        )
         assert status == 200
+
+    def test_lan_peer_cannot_spoof_into_the_list(self):
+        # The S-04 attack: a LAN/VPN client sends the allowed address as
+        # X-Forwarded-For. Its peer is private but NOT a configured proxy, so
+        # the TCP address judges the request, not the header.
+        status, _ = _filtered(
+            ["127.0.0.1"],
+            headers=[("X-Forwarded-For", "127.0.0.1")],
+            client=("192.168.1.50", 1234),
+        )
+        assert status == 403
+
+    def test_trusted_proxy_entry_is_validated(self):
+        with pytest.raises(ValueError):
+            CallerFilter(_ok_app, ["10.0.0.5"], trusted_proxies=["not-an-ip"])
 
     def test_malformed_xff_from_private_peer_refused(self):
         status, _ = _filtered(

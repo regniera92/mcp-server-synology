@@ -1448,3 +1448,31 @@ class TestClientIpAllowList:
         # widen or narrow who may reach the endpoint.
         with pytest.raises(ValueError, match="not a valid IP address or CIDR"):
             self._load(MCP_HTTP_ALLOWED_CLIENT_IPS="10.0.0.0/24,not-an-ip")
+
+
+class TestTrustedProxies:
+    """MCP_HTTP_TRUSTED_PROXIES wiring (SECURITY_REVIEW S-04): which peers'
+    X-Forwarded-For the endpoint believes, validated at load."""
+
+    def _load(self, **env):
+        import config as config_module
+
+        reload_config()
+        with clear_env(**env):
+            with patch.object(config_module.os.path, "exists", return_value=False):
+                with patch.object(Path, "exists", return_value=False):
+                    return config_module.SynologyConfig()
+
+    def test_env_is_parsed_into_a_list(self):
+        cfg = self._load(MCP_HTTP_TRUSTED_PROXIES=" 172.18.0.2 , 10.0.0.0/24 ,, fd00::/8 ")
+        assert cfg.http_trusted_proxies == ["172.18.0.2", "10.0.0.0/24", "fd00::/8"]
+
+    def test_absent_means_loopback_only(self):
+        cfg = self._load()
+        assert cfg.http_trusted_proxies == []
+
+    def test_malformed_entry_aborts_startup(self):
+        # Fail closed like the client allow-list: a typo must not silently
+        # decide who counts as a proxy.
+        with pytest.raises(ValueError, match="not a valid IP address or CIDR"):
+            self._load(MCP_HTTP_TRUSTED_PROXIES="172.18.0.0/16,not-an-ip")

@@ -83,6 +83,21 @@ class SynologyConfig:
         ]
         parse_allowed_networks(self.http_allowed_client_ips)
 
+        # IPs/CIDRs whose X-Forwarded-For header this server believes
+        # (SECURITY_REVIEW S-04). Loopback peers are always believed; every
+        # OTHER private peer is NOT by default, because the private ranges
+        # cover the whole LAN/VPN and every container on a shared Docker
+        # network — each of which could otherwise spoof its way into the
+        # client allow-list with one header. Name the proxy containers/hosts
+        # here when they are not on loopback. Validated at load so a malformed
+        # entry aborts startup, same as the client allow-list.
+        self.http_trusted_proxies = [
+            part.strip()
+            for part in os.getenv("MCP_HTTP_TRUSTED_PROXIES", "").split(",")
+            if part.strip()
+        ]
+        parse_allowed_networks(self.http_trusted_proxies)
+
         # Legacy single-NAS env vars (still supported as fallback)
         self.synology_url = os.getenv("SYNOLOGY_URL")
         self.synology_username = os.getenv("SYNOLOGY_USERNAME")

@@ -12,12 +12,15 @@ no authentication of their own.
 
 Client address resolution:
 
-* `X-Forwarded-For` is trusted **only when the TCP peer is loopback or
-  otherwise private** (`ipaddress.is_private`: the RFC1918 ranges, CGNAT,
-  Docker networks, and the documentation/test nets) — the reverse-proxy case
-  (DSM/Nginx on the same host, or a proxy container on the Docker network).
-  A direct public peer's `X-Forwarded-For` is ignored, so a client cannot
-  spoof its way into the allow-list by setting the header itself.
+* `X-Forwarded-For` is trusted **only from provable proxies**: the TCP peer
+  must be loopback, or an address explicitly configured in
+  `MCP_HTTP_TRUSTED_PROXIES` (IPs/CIDRs). SECURITY_REVIEW S-04: the old rule
+  trusted *any* private peer — but the private ranges cover every LAN/VPN
+  address and every container on a shared Docker network, so any of them
+  could set `X-Forwarded-For: <allowed address>` and satisfy the
+  allow-list. A proxy whose peer is in the trusted list is expected to
+  **overwrite** `X-Forwarded-For` (`proxy_set_header X-Forwarded-For
+  $remote_addr`), not append to a client-supplied header.
 * When trusted, the **first** `X-Forwarded-For` token is the real client (the
   proxy appends the peer behind it); otherwise the TCP peer address is.
 * A peer or `X-Forwarded-For` value that is not an IP address is refused when
@@ -27,11 +30,10 @@ Layering with uvicorn: `run_http` serves the app through `uvicorn.Config`,
 whose `proxy_headers` default rewrites `scope["client"]` from
 `X-Forwarded-For` when the peer is exactly `127.0.0.1` (uvicorn's default
 `forwarded_allow_ips`). That covers the same-host reverse proxy one layer
-down; this filter extends the same first-token semantics to proxies on
-private ranges (e.g. a proxy container on the Docker network, which uvicorn's
-exact-loopback default does not cover) and keeps the fail-closed rules for
-everything else. The two agree on which address ends up being judged, so a
-request is either refused or passed by this filter's rules alone.
+down; this filter applies the same first-token semantics to the explicitly
+configured proxies and keeps the fail-closed rules for everything else. The
+two agree on which address ends up being judged, so a request is either
+refused or passed by this filter's rules alone.
 
 Browser-facing routes are exempt: `/login`, `/relogin`, `/authorize` and
 `/health`. Users sign in from their own browsers, whose addresses are not the
@@ -43,9 +45,11 @@ OAuth `/token` and `/register` routes — are always filtered.
 
 Trust model: `docker-compose.http.yml` publishes the port on loopback only,
 so only a same-host reverse proxy can reach the server and the address it
-forwards is the real caller. If the endpoint is reachable directly, run it
-behind a proxy that overwrites `X-Forwarded-For`, or expect spoofed peers to
-be measured by their TCP address (which the allow-list then judges).
+forwards is the real caller. A proxy running elsewhere on a Docker network
+must be named in `MCP_HTTP_TRUSTED_PROXIES` for its `X-Forwarded-For` to be
+believed; if the endpoint is reachable directly, run it behind a proxy that
+overwrites `X-Forwarded-For`, or expect spoofed peers to be measured by their
+TCP address (which the allow-list then judges).
 """
 
 from __future__ import annotations
@@ -99,9 +103,23 @@ def _peer_host(scope: dict) -> str:
     return "<unknown>"
 
 
-def _trusted_peer(peer_ip: Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]) -> bool:
-    """May this peer's X-Forwarded-For be believed? Loopback and private only."""
-    return peer_ip is not None and (peer_ip.is_loopback or peer_ip.is_private)
+def _trusted_peer(
+    peer_ip: Optional[ipaddress.IPv4Address | ipaddress.IPv6Address],
+    trusted_proxies: "list[ipaddress.IPv4Network | ipaddress.IPv6Network]",
+) -> bool:
+    """May this peer's X-Forwarded-For be believed?
+
+    Loopback, plus the explicitly configured trusted proxies only. The
+    previous rule (any `is_private` peer) trusted the whole LAN/VPN and every
+    container on a shared Docker network — SECURITY_REVIEW S-04: that is the
+    exact population the allow-list is supposed to exclude, and each member
+    could spoof its way past it with one header.
+    """
+    if peer_ip is None:
+        return False
+    if peer_ip.is_loopback:
+        return True
+    return any(peer_ip in net for net in trusted_proxies)
 
 
 class CallerFilter:
@@ -117,10 +135,12 @@ class CallerFilter:
         app: object,
         allowed: Iterable[str],
         *,
+        trusted_proxies: Iterable[str] = (),
         exempt_paths: frozenset[str] = EXEMPT_PATHS,
     ):
         self._app = app
         self._networks = parse_allowed_networks(allowed)
+        self._trusted_proxies = parse_allowed_networks(trusted_proxies)
         self._exempt_paths = exempt_paths
 
     async def __call__(self, scope: dict, receive: _Receive, send: _Send) -> None:
@@ -156,7 +176,7 @@ class CallerFilter:
                 forwarded = value.decode("latin-1")
                 break
 
-        if forwarded is not None and _trusted_peer(peer_ip):
+        if forwarded is not None and _trusted_peer(peer_ip, self._trusted_proxies):
             # First token is the original client; the proxy appends behind it.
             # A malformed header from a trusted proxy is refused, not skipped.
             return _parse_ip(forwarded.split(",")[0])

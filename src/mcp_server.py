@@ -2589,10 +2589,17 @@ class SynologyMCPServer:
                 # whole app, so /mcp, the OAuth routes and the login pages are
                 # all covered (browser-facing sign-in routes stay exempt — see
                 # caller_filter). Not set = open to anyone who can reach it.
-                app = CallerFilter(app, config.http_allowed_client_ips)
+                # X-Forwarded-For is believed only from loopback and the
+                # explicitly configured trusted proxies (SECURITY_REVIEW S-04).
+                app = CallerFilter(
+                    app,
+                    config.http_allowed_client_ips,
+                    trusted_proxies=config.http_trusted_proxies,
+                )
                 logger.info(
-                    "Client IP allow-list active: %s (exempt: %s)",
+                    "Client IP allow-list active: %s (trusted XFF proxies: %s; exempt: %s)",
                     ", ".join(config.http_allowed_client_ips),
+                    ", ".join(config.http_trusted_proxies) or "loopback only",
                     ", ".join(sorted(EXEMPT_PATHS)),
                 )
             logger.info(
