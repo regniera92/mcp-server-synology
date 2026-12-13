@@ -30,6 +30,12 @@
   (`/login`, `/relogin`, `/authorize`, `/health` — added with multi-user mode) are exempt; `/mcp` and the
   OAuth token/registration routes are always filtered. See `src/caller_filter.py` and the README Security note.
 
+- **The login pages disclose the password-storage policy.** Every render of
+  `/login` and `/relogin` states whether the submitted password is kept for
+  silent re-authentication (`MCP_STORE_PASSWORDS`, default off — memory-only)
+  and that the NAS trusted-device token is always stored encrypted; the notice
+  also gives the deletion paths (revoke the connection in Open Web UI, or sign
+  in again with storage off, which overwrites the stored copy).
 - **Login warms the caller's scope.** A successful `/login`/`/relogin` hands the
   validated DSM sessions to the caller's `SessionScope`, so the first tool calls
   work with the default `MCP_STORE_PASSWORDS=false` — previously they looped on

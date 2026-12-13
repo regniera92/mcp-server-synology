@@ -85,6 +85,23 @@ def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
     return HTMLResponse(document, status_code=status, headers=dict(_NO_STORE))
 
 
+_STORAGE_NOTE_OFF = (
+    "Password storage: <b>off</b> — your password is not kept on this server; it "
+    "only opens this session (held in memory until restart), and you will sign in "
+    "again after a restart. The NAS trusted-device token (which skips the one-time "
+    "code on later sign-ins) IS stored encrypted; revoking this connection in "
+    "Open Web UI removes it."
+)
+_STORAGE_NOTE_ON = (
+    "Password storage: <b>on</b> — your password is stored encrypted on this server "
+    "so it can re-authenticate you silently after restarts or session expiry. To "
+    "delete stored credentials: revoke this connection in Open Web UI (removes your "
+    "whole record), or sign in again on a server configured with storage off "
+    "(overwrites the stored password). The NAS trusted-device token is stored "
+    "encrypted in both modes."
+)
+
+
 def _login_form(
     *,
     action: str,
@@ -92,6 +109,7 @@ def _login_form(
     csrf: str = "",
     error: str = "",
     otp: bool = False,
+    storage_note: str = "",
 ) -> str:
     """The sign-in form. Every dynamic value is escaped; credentials are never
     echoed back into the fields."""
@@ -117,7 +135,8 @@ def _login_form(
         '<input id="password" name="password" type="password" autocomplete="current-password" required>'
         f"{otp_html}"
         "<button type=\"submit\">Sign in</button></form>"
-        '<p class="note">Credentials go only to your Synology NAS. Never share them in chat.</p>'
+        + (f'<p class="note">{storage_note}</p>' if storage_note else "")
+        + '<p class="note">Credentials go only to your Synology NAS. Never share them in chat.</p>'
     )
 
 
@@ -279,6 +298,10 @@ def build_login_routes(
         def auth_factory(base_url: str, verify_ssl: bool) -> SynologyAuth:  # noqa: D401
             return SynologyAuth(base_url, verify_ssl=verify_ssl)
 
+    # Disclosed on every render of the form: whether the submitted password is
+    # kept for silent re-authentication, and how stored credentials are removed.
+    storage_note = _STORAGE_NOTE_ON if settings.store_passwords else _STORAGE_NOTE_OFF
+
     async def login(request: Request) -> Response:
         if request.method == "GET":
             tx = request.query_params.get("tx", "")
@@ -287,7 +310,12 @@ def build_login_routes(
                 return _expired_page()
             return _page(
                 "Synology sign-in",
-                _login_form(action="/login", tx=transaction.tx, csrf=transaction.csrf),
+                _login_form(
+                    action="/login",
+                    tx=transaction.tx,
+                    csrf=transaction.csrf,
+                    storage_note=storage_note,
+                ),
             )
 
         form = {key: value for key, value in parse_qsl((await request.body()).decode("utf-8", "replace"))}
@@ -309,6 +337,7 @@ def build_login_routes(
                     tx=transaction.tx,
                     csrf=transaction.csrf,
                     error="Username and password are required.",
+                    storage_note=storage_note,
                 ),
             )
 
@@ -325,6 +354,7 @@ def build_login_routes(
                     error="No configured Synology accepted these credentials."
                     + (" Your account requires a one-time code." if otp_needed else ""),
                     otp=otp_needed,
+                    storage_note=storage_note,
                 ),
             )
 
@@ -344,7 +374,7 @@ def build_login_routes(
     async def relogin(request: Request) -> Response:
         if request.method == "GET":
             csrf = secrets.token_urlsafe(32)
-            body = _login_form(action="/relogin", csrf=csrf)
+            body = _login_form(action="/relogin", csrf=csrf, storage_note=storage_note)
             response = _page("Re-authenticate", body)
             response.set_cookie(
                 _RELOGIN_COOKIE,
@@ -377,7 +407,11 @@ def build_login_routes(
             "Synology. Nothing was stored.</p>"
         )
         if not username or not password:
-            return _page("Re-authenticate", failure + _login_form(action="/relogin", csrf=cookie), status=400)
+            return _page(
+                "Re-authenticate",
+                failure + _login_form(action="/relogin", csrf=cookie, storage_note=storage_note),
+                status=400,
+            )
 
         per_nas, any_ok, otp_needed, auths = await _fleet_login(
             auth_factory, fleet, username, password, otp_code
@@ -386,7 +420,9 @@ def build_login_routes(
             # Uniform error text: /relogin is unauthenticated and must not
             # become a username-enumeration oracle. The OTP re-prompt is the
             # one exception — it only appears when DSM itself asked for 2FA.
-            body = failure + _login_form(action="/relogin", csrf=cookie, otp=otp_needed)
+            body = failure + _login_form(
+                action="/relogin", csrf=cookie, otp=otp_needed, storage_note=storage_note
+            )
             return _page("Re-authenticate", body)
 
         subject = username.lower()

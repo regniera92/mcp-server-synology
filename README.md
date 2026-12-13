@@ -374,6 +374,30 @@ mode (a warning says so): accounts come from the browser sign-in. With the defau
 `MCP_STORE_PASSWORDS=false`, a restart asks each user to sign in again (their OAuth
 session survives; the DSM session does not).
 
+### Password storage & deletion
+
+The login and relogin pages **state the active policy on every render**. With the
+default `MCP_STORE_PASSWORDS=false`, a password is never written to disk — it only
+opens the session (held in server memory until restart), and the next sign-in
+re-asks. With the opt-in, it is stored encrypted (Fernet) for silent
+re-authentication after restarts or session expiry. Independently of that switch,
+each NAS's **trusted-device token** (`did` — what skips the one-time code) is
+always stored encrypted, because it is what makes 2FA accounts usable across
+restarts.
+
+To delete stored credentials:
+
+- **Revoke the connection in Open Web UI** (or POST `/revoke`): the user's whole
+  record goes — password, device tokens, OAuth tokens — and their DSM sessions
+  are logged out. They sign in again to re-establish.
+- **Sign in again on a server with `MCP_STORE_PASSWORDS=false`**: the new record
+  replaces the old one, so the stored password is overwritten with `null`.
+- **Operator-side**: delete the state volume (or call `UserSessionRegistry.forget`
+  per subject) — everyone signs in again.
+
+Turning the switch off does not retroactively erase an already-stored password —
+it is overwritten at the user's next sign-in, or removed by revocation.
+
 ### What is withheld in this mode
 
 - `synology_login` / `synology_logout` — authentication **is** the browser flow; a

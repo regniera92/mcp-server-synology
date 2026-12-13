@@ -620,3 +620,42 @@ def test_route_paths_match_the_caller_filter_exemptions(env):
     paths = {route.path for route in routes}
     assert paths == {"/login", "/relogin", "/health"}
     assert paths <= set(EXEMPT_PATHS)
+
+
+class TestStorageNotice:
+    """The forms disclose the active password-storage policy and how stored
+    credentials are deleted — on every render, in both modes."""
+
+    def test_login_form_states_storage_off_by_default(self, env):
+        app, _ = build_app(env, make_factory())
+        tx = run(new_transaction(env.provider))
+        response = run(_request(app, "GET", "/login", query=f"tx={tx}"))
+        assert response.status == 200
+        assert "Password storage: <b>off</b>" in response.text
+        assert "not kept on this server" in response.text
+        # The device-token disclosure appears in both modes.
+        assert "trusted-device token" in response.text
+
+    def test_login_error_rerender_keeps_the_notice(self, env):
+        app, _ = build_app(env, make_factory())
+        tx = run(new_transaction(env.provider))
+        body = login_body(env, tx, password="")
+        response = run(_request(app, "POST", "/login", body=body,
+                                headers=[("Content-Type", "application/x-www-form-urlencoded")]))
+        assert response.status == 200
+        assert "Password storage: <b>off</b>" in response.text
+
+    def test_relogin_form_states_storage_on_when_enabled(self, tmp_path):
+        settings = MultiUserSettings(public_url="https://mcp.test", store_passwords=True)
+        enabled_env = _make_env(tmp_path / "on", settings)
+        try:
+            app, _ = build_app(enabled_env, make_factory(), settings=settings)
+            response = run(_request(app, "GET", "/relogin"))
+            assert response.status == 200
+            assert "Password storage: <b>on</b>" in response.text
+            assert "encrypted" in response.text
+            assert "revoke this connection" in response.text.lower()
+            assert "overwrites the stored password" in response.text
+            assert "trusted-device token" in response.text
+        finally:
+            enabled_env.state.close()
