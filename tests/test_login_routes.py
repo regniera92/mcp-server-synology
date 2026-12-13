@@ -42,7 +42,10 @@ FLEET = {
 
 
 class FakeAuth:
-    """Stands in for SynologyAuth: scripted per-NAS results, logout tracking."""
+    """Stands in for SynologyAuth: scripted per-NAS results, logout tracking,
+    and the post-login session state (current_session_id / current_syno_token
+    / current_device_id) the warm-scope builder reads — exactly what the real
+    instance holds after a successful login."""
 
     def __init__(self, base_url, verify_ssl=False, results=None):
         self.base_url = base_url
@@ -50,13 +53,22 @@ class FakeAuth:
         self.results = results or {}
         self.login_calls = []
         self.logged_out = False
+        self.current_session_id = None
+        self.current_syno_token = None
         self.current_device_id = None
 
     def login(self, username, password, otp_code=None, device_id=None):
         self.login_calls.append((username, password, otp_code, device_id))
         if otp_code and "with_otp" in self.results:
-            return self.results["with_otp"]
-        return self.results.get("default", {"success": False, "error": {"code": "unknown"}})
+            result = self.results["with_otp"]
+        else:
+            result = self.results.get("default", {"success": False, "error": {"code": "unknown"}})
+        if isinstance(result, dict) and result.get("success"):
+            data = result.get("data") or {}
+            self.current_session_id = data.get("sid")
+            self.current_syno_token = data.get("synotoken")
+            self.current_device_id = data.get("device_id") or data.get("did")
+        return result
 
     def logout(self):
         self.logged_out = True
@@ -80,7 +92,7 @@ def make_factory(results_by_nas=None, broken=()):
 
 
 def ok(did_key="device_id", did="DID-1"):
-    data = {"sid": "SID-abc"}
+    data = {"sid": "SID-abc", "synotoken": "tok-abc"}
     if did is not None:
         data[did_key] = did
     return {"success": True, "data": data}
@@ -316,7 +328,7 @@ def test_post_login_403_prompts_for_otp_then_succeeds(env):
     assert record["nass"]["nas1"] == {"device_id": "DID-V6", "last_error": None}
 
 
-def test_post_login_success_redirects_stores_record_and_cleans_sessions(env):
+def test_post_login_success_redirects_stores_record_and_warms_scope(env):
     factory = make_factory(
         {NAS1: {"default": ok(did_key="device_id", did="DID-1")}, NAS2: {"default": fail(400)}}
     )
@@ -343,10 +355,39 @@ def test_post_login_success_redirects_stores_record_and_cleans_sessions(env):
     }
     # The transaction is single-use.
     assert env.provider.get_transaction(tx) is None
-    # The throwaway validation session is logged out; the failed NAS is not.
+    # The validated sessions WARM the caller's scope: with store_passwords
+    # off, this is the caller's live credential until the process restarts —
+    # the first tool calls ride these sessions instead of looping on a
+    # password that will never be stored.
+    scope = env.registry.cached_scope("alice")
+    assert scope is not None
+    assert scope.sessions == {NAS1: "SID-abc"}
+    assert scope.syno_tokens == {NAS1: "tok-abc"}
+    assert scope.nas_errors == {"nas2": "DSM error code 400"}
+    assert scope.pending_logins[NAS1].device_id == "DID-1"
+    assert scope.auth_instances[NAS1].on_relogin == scope.resync
     by_url = {auth.base_url: auth for auth in factory.created}
-    assert by_url[NAS1].logged_out is True
-    assert by_url[NAS2].logged_out is False
+    assert by_url[NAS1].logged_out is False  # the session is now IN USE
+
+
+def test_warm_scope_satisfies_scope_for_without_a_stored_password(env):
+    """The re-auth-loop regression: store_passwords=False leaves the record
+    password-less, so _build_scope_for would raise — scope_for must instead
+    serve the warm scope the login cached, and the builder must never run."""
+    factory = make_factory({NAS1: {"default": ok()}, NAS2: {"default": fail(400)}})
+    app, _ = build_app(env, factory)
+    tx = run(new_transaction(env.provider))
+    response = run(_request(app, "POST", "/login", body=login_body(env, tx),
+                            headers=[("Content-Type", "application/x-www-form-urlencoded")]))
+    assert response.status == 302
+
+    def builder():
+        raise AssertionError("the warm scope must be served without rebuilding")
+
+    scope = env.registry.scope_for("alice", builder)
+    assert scope.sessions == {NAS1: "SID-abc"}
+    # …and nothing was persisted: the password is still not on disk.
+    assert env.state.load_user_session("alice")["password"] is None
 
 
 def test_post_login_persists_password_when_enabled(tmp_path):
@@ -496,6 +537,13 @@ def test_relogin_success_updates_the_record_and_merges_device_ids(env):
         "last_error": "DSM error code unreachable",
     }
     assert record["nass"]["nas2"] == {"device_id": "DID-OLD-2", "last_error": None}
+    # The fresh nas2 session warms the scope; the unreachable nas1 lands in
+    # nas_errors but has no session to carry.
+    scope = env.registry.cached_scope("alice")
+    assert scope is not None
+    assert scope.sessions == {NAS2: "SID-abc"}
+    assert scope.nas_errors == {"nas1": "DSM error code unreachable"}
+    assert scope.pending_logins[NAS2].device_id == "DID-OLD-2"  # merged did kept
 
 
 def test_relogin_failure_writes_nothing_and_does_not_enumerate(env):

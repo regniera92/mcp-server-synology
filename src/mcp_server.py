@@ -474,6 +474,29 @@ class SynologyMCPServer:
                     ],
                     is_error=True,
                 )
+            except ReauthRequiredError as exc:
+                # No usable DSM session for this caller (e.g. store_passwords
+                # is off and the process restarted): a structured refusal
+                # naming the relogin page, with isError set so no client
+                # reads it as a success.
+                return CallToolResult(
+                    content=[
+                        types.TextContent(
+                            type="text",
+                            text=json.dumps(
+                                {
+                                    "success": False,
+                                    "error": {
+                                        "code": "reauth_required",
+                                        "message": str(exc),
+                                    },
+                                },
+                                indent=2,
+                            ),
+                        )
+                    ],
+                    is_error=True,
+                )
             except Exception as e:
                 # SECURITY_REVIEW S-03: `e` can carry a requests failure whose
                 # text embeds the full URL — `_sid=<live session>` included on
@@ -1225,7 +1248,21 @@ class SynologyMCPServer:
         subject = current_subject()  # raises ReauthRequiredError: fail closed
         # scope_for calls the builder with NO arguments (it holds the registry
         # lock while it runs) — bind the subject in a closure.
-        scope = self._registry.scope_for(subject, lambda: self._build_scope_for(subject))
+        try:
+            scope = self._registry.scope_for(subject, lambda: self._build_scope_for(subject))
+        except ReauthRequiredError as exc:
+            # A scope that cannot be built (no stored password, or a NAS that
+            # refused the account) must still leave a trace: the refusal is
+            # attributed exactly like any other call (D7). Without this, a
+            # re-auth loop is invisible in the audit trail — the failure
+            # happens before _dispatch_in_scope records anything.
+            tool_entry = self._tool_registry.get(name)
+            risk = risk_for(tool_entry[0].annotations, name) if tool_entry else Risk.DESTRUCTIVE
+            self._record_audit(
+                name, arguments, "reauth_required", risk, None,
+                error=str(exc), subject=subject,
+            )
+            raise
         token = CURRENT_SCOPE.set(scope)
         try:
             return await self._dispatch_in_scope(name, arguments, ctx, params, subject=subject)

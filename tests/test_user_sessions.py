@@ -204,6 +204,34 @@ class TestScopeCache:
         assert first is second
         assert len(built) == 1
 
+    def test_cache_warm_scope_is_served_without_building(self, registry):
+        """The login routes install a pre-built scope right after a fleet
+        validation; scope_for must hand it back without ever calling the
+        builder (which would demand a stored password)."""
+        warm = FakeScope("warm")
+        registry.cache_warm_scope("alice", warm)
+
+        def boom():
+            raise AssertionError("the warm scope must not trigger a rebuild")
+
+        assert registry.cached_scope("alice") is warm
+        assert registry.scope_for("alice", boom) is warm
+
+    def test_cache_warm_scope_logs_out_the_previous_one(self, registry):
+        """A second sign-in for the same subject replaces the warm scope; the
+        evicted one's DSM sessions must not dangle on the NAS."""
+        old = FakeScope("old")
+        registry.cache_warm_scope("alice", old)
+        registry.cache_warm_scope("alice", FakeScope("new"))
+
+        assert old.logged_out == 1
+        assert registry.cached_scope("alice").name == "new"
+
+    def test_save_login_evicts_a_warm_scope(self, registry):
+        registry.cache_warm_scope("alice", FakeScope("warm"))
+        sign_in(registry)  # save_login evicts the cached scope
+        assert registry.cached_scope("alice") is None
+
     def test_scopes_are_per_subject(self, registry):
         alice = registry.scope_for("alice", lambda: FakeScope("alice"))
         bob = registry.scope_for("bob", lambda: FakeScope("bob"))

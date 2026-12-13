@@ -166,6 +166,21 @@ class UserSessionRegistry:
         with self._lock:
             return self._scopes.get(subject)
 
+    def cache_warm_scope(self, subject: str, scope: Any) -> None:
+        """Install a pre-built scope for `subject`, logging out any previous one.
+
+        The login routes use this right after a successful fleet validation:
+        the DSM sessions that validation opened become the caller's live
+        session, so the first tool calls ride them instead of demanding a
+        stored password (which `store_passwords=False` never keeps). A scope
+        evicted this way — a second sign-in for the same subject — is logged
+        out best-effort so its DSM sessions do not dangle on the NAS.
+        """
+        with self._lock:
+            previous = self._scopes.pop(subject, None)
+            self._scopes[subject] = scope
+        self._logout_scope(previous)
+
     def scope_for(self, subject: str, builder: Callable[[], Any]) -> Any:
         """Return the caller's cached scope, building it through `builder` on first use.
 

@@ -78,7 +78,9 @@ def clean_auth_context():
 
 class FakeAuth:
     """Stands in for SynologyAuth: sid echoes the username so two scopes are
-    observably disjoint."""
+    observably disjoint. Mirrors the real instance's post-login state
+    (current_session_id / current_syno_token / current_device_id) because the
+    warm-scope builder reads it."""
 
     def __init__(self, base_url, verify_ssl=False):
         self.base_url = base_url
@@ -86,6 +88,9 @@ class FakeAuth:
         self.on_relogin = None
         self.login_calls = []
         self.logged_out = False
+        self.current_session_id = None
+        self.current_syno_token = None
+        self.current_device_id = None
         self.result = None  # per-test override
 
     def login(self, username, password, otp_code=None, device_id=None):
@@ -370,6 +375,56 @@ class TestDispatchSubjectIntegration:
         set_caller("alice")
         asyncio.run(env.srv._dispatch_tool("whoami", {}))
         assert CURRENT_SCOPE.get() is None
+
+
+class TestReauthRequiredRendering:
+    """The structured refusal a client without a usable DSM session gets —
+    and the audit trace it must leave (the dev-stack log review found the
+    refusals were invisible: they died before _dispatch_in_scope records)."""
+
+    def test_missing_subject_renders_structured(self, multi_user, tmp_path):
+        from mcp.types import CallToolRequestParams
+
+        srv = make_server(tmp_path)
+        srv.server = srv._create_server()
+        entry = srv.server._request_handlers["tools/call"]
+        result = asyncio.run(
+            entry.handler(None, CallToolRequestParams(name="anything", arguments={}))
+        )
+        assert result.is_error is True
+        payload = json.loads("".join(block.text for block in result.content))
+        assert payload["error"]["code"] == "reauth_required"
+
+    def test_unbuildable_scope_refusal_is_structured_and_audited(
+        self, multi_user, fleet, tmp_path
+    ):
+        """A subject with a record but no stored password (store_passwords
+        off + restart) gets the relogin URL, and the refusal is audited
+        under that subject."""
+        from mcp.types import CallToolRequestParams
+
+        settings = MultiUserSettings(public_url="https://mcp.test")
+        state = StateStore(tmp_path / "state.db", StateEncryption(Fernet.generate_key()))
+        registry = UserSessionRegistry(settings, state)
+        registry.save_login("alice", "alice", None, {})  # no password on disk
+        try:
+            srv = make_server(tmp_path, registry=registry)
+            srv.server = srv._create_server()
+            set_caller("alice")
+            entry = srv.server._request_handlers["tools/call"]
+            result = asyncio.run(
+                entry.handler(None, CallToolRequestParams(name="anything", arguments={}))
+            )
+            assert result.is_error is True
+            payload = json.loads("".join(block.text for block in result.content))
+            assert payload["error"]["code"] == "reauth_required"
+            assert "https://mcp.test/relogin" in payload["error"]["message"]
+
+            line = json.loads((tmp_path / "audit.jsonl").read_text().strip().splitlines()[-1])
+            assert line["outcome"] == "reauth_required"
+            assert line["subject"] == "alice"
+        finally:
+            state.close()
 
 
 # ---------------------------------------------------------------------------

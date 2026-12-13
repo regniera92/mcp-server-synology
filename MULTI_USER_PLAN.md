@@ -454,3 +454,13 @@ required it. These amendments are normative; the sections they touch are marked.
     state volume, `no-new-privileges` + `cap_drop: ALL`); the Dockerfile
     pre-creates the state directory with container ownership so the named volume
     initialises writable by the unprivileged user.
+14. **A successful `/login`/`/relogin` warms the caller's scope** (found by live
+    testing, not by the plan or the review): with `store_passwords=False` the
+    record carries no password, `_build_scope_for` refuses to build without one,
+    and the login routes logged the validation sessions out — so the first tool
+    call looped forever on `reauth_required`. The validated sessions now become
+    the caller's live scope (`UserSessionRegistry.cache_warm_scope`), carrying
+    their auth instances (in-memory credentials for silent refresh) and the
+    merged device tokens; a second sign-in logs the evicted scope's sessions
+    out. `reauth_required` refusals are now audited under the subject and
+    rendered as structured tool errors.

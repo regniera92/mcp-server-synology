@@ -30,6 +30,14 @@
   (`/login`, `/relogin`, `/authorize`, `/health` — added with multi-user mode) are exempt; `/mcp` and the
   OAuth token/registration routes are always filtered. See `src/caller_filter.py` and the README Security note.
 
+- **Login warms the caller's scope.** A successful `/login`/`/relogin` hands the
+  validated DSM sessions to the caller's `SessionScope`, so the first tool calls
+  work with the default `MCP_STORE_PASSWORDS=false` — previously they looped on
+  `reauth_required` forever (the record carried no password to build a scope
+  from, and the validation sessions were logged out). A second sign-in logs the
+  evicted scope's sessions out; `reauth_required` refusals are now audited under
+  the subject and rendered as structured errors. See `MULTI_USER_PLAN.md` §14.14.
+
 ### Changed
 - **BREAKING: `X-Forwarded-For` is trusted only from loopback and `MCP_HTTP_TRUSTED_PROXIES`**
   (security review S-04). The old rule believed *any* private peer — but the private ranges cover

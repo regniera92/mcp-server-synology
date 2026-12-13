@@ -11,9 +11,11 @@ Three Starlette routes, registered only in multi-user mode via
   at least one success is required, per-NAS results (trusted-device `did`s,
   failure codes) are stored in the record, and DSM 403 re-prompts the OTP
   field only. On success the browser is redirected with the authorization
-  code — credentials never travel in a URL, and the throwaway sessions the
-  validation created are logged out best-effort afterwards so no dangling DSM
-  sessions linger.
+  code — credentials never travel in a URL — and the DSM sessions the
+  validation opened **warm the caller's scope** (`cache_warm_scope`), so the
+  first tool calls ride them even when `store_passwords` keeps no password on
+  disk. A second sign-in for the same subject logs the previous warm scope's
+  sessions out, so nothing dangles.
 * `GET/POST /relogin` — the page `ReauthRequiredError` messages point at.
   There is no token context in a browser, so the subject is the form's
   username (D2: lowercased DSM account name) — but the stored record is only
@@ -46,6 +48,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 from multiuser.oauth_provider import SynologyOAuthProvider
+from multiuser.sessions import PendingLogin, SessionScope
 from multiuser.settings import MultiUserSettings
 from multiuser.user_sessions import UserSessionRegistry
 from utils.synology_api import scrub_secrets
@@ -180,18 +183,53 @@ async def _fleet_login(
     return per_nas, any_ok, otp_needed, auths
 
 
-async def _logout_validation_sessions(auths: dict[str, Any], ok_names: set[str]) -> None:
-    """Best effort: the SIDs created by the fleet login are throwaway (the
-    record stores device tokens, not SIDs); leaving them open would strand
-    sessions on the NAS until they expire. A dead NAS must never fail the
-    sign-in."""
-    for name, auth in auths.items():
-        if name not in ok_names:
+def _warm_scope(
+    fleet: dict[str, dict],
+    per_nas: dict[str, Any],
+    auths: dict[str, Any],
+    username: str,
+    password: str,
+) -> SessionScope:
+    """Build the caller's scope from the sessions the fleet login just opened.
+
+    With `store_passwords=False` the record never carries a password, so the
+    first tool calls must ride the DSM sessions this sign-in already
+    validated — otherwise every call would demand a credential that will
+    never exist (an infinite re-auth loop). The scope holds those sessions
+    and their auth instances (which cache the credentials **in memory only**,
+    for silent re-login until the process restarts), plus the pending-login
+    records for lazy connects. It is never persisted; a restart falls back to
+    the documented "sign in again" behaviour.
+    """
+    scope = SessionScope()
+    for name, cfg in fleet.items():
+        raw_entry = per_nas.get(name)
+        entry: dict[str, Any] = raw_entry if isinstance(raw_entry, dict) else {}
+        if entry.get("last_error") is not None:
+            scope.nas_errors[name] = str(entry["last_error"])
             continue
-        try:
-            await asyncio.to_thread(auth.logout)
-        except Exception:
-            pass  # best effort by design
+        auth = auths.get(name)
+        sid = getattr(auth, "current_session_id", None)
+        if auth is None or not sid:
+            continue
+        base_url = str(cfg.get("base_url", "")).rstrip("/")
+        scope.sessions[base_url] = sid
+        syno_token = getattr(auth, "current_syno_token", None)
+        if syno_token:
+            scope.syno_tokens[base_url] = syno_token
+        auth.on_relogin = scope.resync
+        scope.auth_instances[base_url] = auth
+        did = entry.get("device_id")
+        if did and not getattr(auth, "current_device_id", None):
+            # The record's trusted-device token is the one relogin() should
+            # present when the session expires; the steady-state login path
+            # does not echo the did back, so carry it from the (merged)
+            # record into the auth instance's cache.
+            auth._cached_device_id = did  # noqa: SLF001 - same codebase
+        scope.pending_logins[base_url] = PendingLogin(
+            name, username, password, did
+        )
+    return scope
 
 
 def _merge_per_nas(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
@@ -296,7 +334,11 @@ def build_login_routes(
             password if settings.store_passwords else None,
             per_nas,
         )
-        await _logout_validation_sessions(auths, {name for name, e in per_nas.items() if e["last_error"] is None})
+        # The validated sessions become the caller's live scope: the first
+        # tool calls ride them instead of demanding a stored password.
+        registry.cache_warm_scope(
+            username.lower(), _warm_scope(fleet, per_nas, auths, username, password)
+        )
         return RedirectResponse(redirect, status_code=302, headers=dict(_NO_STORE))
 
     async def relogin(request: Request) -> Response:
@@ -353,14 +395,19 @@ def build_login_routes(
             old_per_nas = old_record[2]
         except Exception:
             old_per_nas = {}  # no stored record yet: nothing to merge
+        merged = _merge_per_nas(old_per_nas, per_nas)
         registry.save_login(
             subject,
             username,
             password if settings.store_passwords else None,
-            _merge_per_nas(old_per_nas, per_nas),
+            merged,
         )
-        await _logout_validation_sessions(
-            auths, {name for name, e in per_nas.items() if e["last_error"] is None}
+        # Same contract as /login: the freshly validated sessions warm the
+        # caller's scope, so the next tool call works immediately. The merged
+        # per-NAS results feed the warm scope, keeping known-good device
+        # tokens for NASes this sign-in could not reach.
+        registry.cache_warm_scope(
+            subject, _warm_scope(fleet, merged, auths, username, password)
         )
         return _page(
             "Re-authenticated",

@@ -341,7 +341,11 @@ rather than silently falling back to a shared session.
   browser to `/login`, and exchanges the code for tokens.
 - `/login` is a DSM sign-in form: the account is validated against **every configured
   NAS** (at least one must accept it); per-NAS trusted-device tokens are stored
-  encrypted, and a DSM 403 re-prompts for the one-time code only.
+  encrypted, and a DSM 403 re-prompts for the one-time code only. The sessions that
+  sign-in opens **become your live session immediately** — the first tool calls ride
+  them, so nothing extra is asked even with the default `MCP_STORE_PASSWORDS=false`
+  (the password is then held in process memory only, for silent refresh, and never
+  persisted; a restart re-asks, as documented below).
 - Every tool call runs **in that caller's own DSM session** — DSM's per-account ACLs
   are the rights engine. There is no shared fallback session; a caller without a valid
   signed-in record gets `reauth_required` pointing at `/relogin`.
