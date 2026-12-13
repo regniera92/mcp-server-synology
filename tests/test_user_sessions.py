@@ -94,7 +94,10 @@ class TestCredentials:
         assert (username, password) == ("alice", "pw")
         assert nass == per_nas
 
-    def test_record_survives_restart(self, settings, state):
+    def test_record_survives_restart(self, state):
+        """With the operator's explicit opt-in to password storage, the whole
+        record (including the password) survives a restart."""
+        settings = MultiUserSettings(public_url="https://mcp.test", store_passwords=True)
         sign_in(UserSessionRegistry(settings, state), password="pw", per_nas={"nas1": {"device_id": "d"}})
 
         restarted = UserSessionRegistry(settings, state)
@@ -109,7 +112,18 @@ class TestCredentials:
         with pytest.raises(ReauthRequiredError, match="carries no username"):
             registry.credentials_for("alice")
 
-    def test_password_persisted_by_default(self, registry, state):
+    def test_password_not_persisted_by_default(self, registry, state):
+        """SECURITY_REVIEW S-09 amends plan D5: store_passwords defaults to
+        False, so a stored record carries password: null unless the operator
+        opts in explicitly."""
+        sign_in(registry, password="pw")
+
+        assert state.load_user_session("alice")["password"] is None
+
+    def test_password_persisted_when_enabled(self, state):
+        settings = MultiUserSettings(public_url="https://mcp.test", store_passwords=True)
+        registry = UserSessionRegistry(settings, state)
+
         sign_in(registry, password="pw")
 
         assert state.load_user_session("alice")["password"] == "pw"

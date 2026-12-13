@@ -7,6 +7,7 @@ never stored in clear.
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -52,6 +53,17 @@ class StateStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
+        # SECURITY_REVIEW S-09: SQLite creates the database with the process
+        # umask (commonly 0644). Every value in it is encrypted, but the
+        # schema, subjects and timestamps are not, and a world-readable store
+        # invites tampering and offline analysis — restrict the file and the
+        # WAL sidecars it creates alongside it.
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(str(path) + suffix)
+            try:
+                os.chmod(candidate, 0o600)
+            except OSError:
+                pass  # sidecars may not exist yet on some platforms/configs
 
     def close(self) -> None:
         with self._lock:

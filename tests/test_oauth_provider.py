@@ -151,10 +151,23 @@ class TestLoginCompletion:
         assert redirect.startswith("https://owui.test/oauth/clients/mcp:x/callback?")
         assert "code=" in redirect
         assert "state=st-123" in redirect
-        # The subject is the lowercased DSM username; the record keeps the original.
+        # The subject is the lowercased DSM username; the record keeps the
+        # original. store_passwords defaults to False (SECURITY_REVIEW S-09),
+        # so the persisted record carries no password.
         stored = state.load_user_session("alice")
-        assert stored == {"username": "Alice", "password": "pw", "nass": {"nas1": {"device_id": "did-1"}}}
+        assert stored == {"username": "Alice", "password": None, "nass": {"nas1": {"device_id": "did-1"}}}
         assert provider.get_transaction(tx) is None
+
+    @pytest.mark.asyncio
+    async def test_complete_login_persists_password_when_enabled(self, state):
+        settings = MultiUserSettings(public_url="https://mcp.test", store_passwords=True)
+        registry = UserSessionRegistry(settings, state)
+        provider = SynologyOAuthProvider(settings, state, registry)
+
+        url = await provider.authorize(make_client(), make_params())
+        await provider.complete_login(provider.get_transaction(url.split("tx=")[1]), "alice", "pw", {})
+
+        assert state.load_user_session("alice")["password"] == "pw"
 
     @pytest.mark.asyncio
     async def test_code_is_bound_to_the_subject(self, provider):
@@ -220,6 +233,55 @@ class TestTokenExchange:
         assert new_access.subject == "alice"
         assert state.load_refresh_token(tokens.refresh_token) is None
         assert state.load_refresh_token(refreshed.refresh_token) is not None
+
+    @pytest.mark.asyncio
+    async def test_refresh_without_scopes_keeps_the_stored_ones(self, provider):
+        client, code = await authorized_code(provider)
+        tokens = await provider.exchange_authorization_code(client, code)
+
+        refreshed = await provider.exchange_refresh_token(
+            client, await provider.load_refresh_token(client, tokens.refresh_token), None
+        )
+
+        access = await provider.load_access_token(refreshed.access_token)
+        assert access.scopes == ["mcp"]
+
+    @pytest.mark.asyncio
+    async def test_refresh_cannot_widen_scopes(self, provider):
+        """SECURITY_REVIEW S-09: a refresh request may not change the scopes
+        of the original authorization."""
+        client, code = await authorized_code(provider)
+        tokens = await provider.exchange_authorization_code(client, code)
+        refresh = await provider.load_refresh_token(client, tokens.refresh_token)
+
+        with pytest.raises(TokenError) as excinfo:
+            await provider.exchange_refresh_token(client, refresh, ["mcp", "admin"])
+        assert excinfo.value.error == "invalid_scope"
+
+        # The refused attempt did not burn the token either.
+        assert await provider.load_refresh_token(client, tokens.refresh_token) is not None
+
+    @pytest.mark.asyncio
+    async def test_refresh_token_carries_an_expiry(self, provider, state):
+        client, code = await authorized_code(provider)
+        tokens = await provider.exchange_authorization_code(client, code)
+
+        payload = state.load_refresh_token(tokens.refresh_token)
+        assert payload["expires_at"] is not None
+        assert payload["expires_at"] > time.time()
+
+    @pytest.mark.asyncio
+    async def test_expired_refresh_token_is_refused_and_deleted(self, provider, state):
+        client, code = await authorized_code(provider)
+        tokens = await provider.exchange_authorization_code(client, code)
+
+        # Age the stored token past its lifetime.
+        payload = state.load_refresh_token(tokens.refresh_token)
+        payload["expires_at"] = int(time.time()) - 1
+        state.save_refresh_token(tokens.refresh_token, payload["client_id"], payload["subject"], payload)
+
+        assert await provider.load_refresh_token(client, tokens.refresh_token) is None
+        assert state.load_refresh_token(tokens.refresh_token) is None
 
     @pytest.mark.asyncio
     async def test_refresh_of_another_client_is_invisible(self, provider):

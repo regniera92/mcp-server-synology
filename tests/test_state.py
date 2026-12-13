@@ -1,6 +1,7 @@
 """Tests for the multi-user SQLite state store."""
 
 import sqlite3
+import stat
 
 import pytest
 from cryptography.fernet import Fernet
@@ -60,6 +61,13 @@ class TestOAuthClients:
             "SELECT info_enc FROM oauth_clients WHERE client_id = ?", ("abc",)
         ).fetchone()[0]
         assert b"s3cret" not in raw
+
+    def test_database_file_is_owner_only(self, store_path, encryption):
+        """SECURITY_REVIEW S-09: SQLite creates the database with the process
+        umask; the store must restrict it to 0600."""
+        StateStore(store_path, encryption).close()
+
+        assert stat.S_IMODE(store_path.stat().st_mode) == 0o600
 
 
 class TestRefreshTokens:

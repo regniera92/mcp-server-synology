@@ -55,6 +55,7 @@ class SynologyOAuthProvider:
         self.state = state
         self.registry = registry
         self.access_token_ttl = settings.access_token_ttl
+        self.refresh_token_ttl = settings.refresh_token_ttl
         self._codes: dict[str, AuthorizationCode] = {}
         self._access_tokens: dict[str, AccessToken] = {}
         self._transactions: dict[str, LoginTransaction] = {}
@@ -162,14 +163,32 @@ class SynologyOAuthProvider:
         payload = self.state.load_refresh_token(refresh_token)
         if payload is None or payload["client_id"] != (client.client_id or ""):
             return None
+        # SECURITY_REVIEW S-09: refresh tokens used to be stored with no
+        # expiry at all — a leaked token was valid forever. Enforce the
+        # configured lifetime here (the token endpoint goes through this
+        # method), deleting the expired row so it cannot come back.
+        expires_at = payload.get("expires_at")
+        if expires_at is not None and expires_at <= int(time.time()):
+            self.state.delete_refresh_token(refresh_token)
+            return None
         return RefreshToken.model_validate(payload)
 
     async def exchange_refresh_token(self, client, refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
+        # SECURITY_REVIEW S-09: a refresh request may narrow but never widen
+        # (or change) the scopes of the original authorization. The old code
+        # issued whatever the caller asked for, which would let a stolen
+        # refresh token mint tokens for scopes the user never granted.
+        stored = refresh_token.scopes or []
+        if scopes and sorted(scopes) != sorted(stored):
+            raise TokenError(
+                error="invalid_scope",
+                error_description="refresh scopes must match the scopes of the original authorization",
+            )
         self.state.delete_refresh_token(refresh_token.token)
         return self._issue_tokens(
             client.client_id or "",
             refresh_token.subject or "",
-            scopes or refresh_token.scopes,
+            stored,
             refresh_token.resource,
         )
 
@@ -218,7 +237,9 @@ class SynologyOAuthProvider:
                 "token": refresh,
                 "client_id": client_id,
                 "scopes": scopes,
-                "expires_at": None,
+                # Bounded lifetime (SECURITY_REVIEW S-09); load_refresh_token
+                # enforces it and deletes the row once it lapses.
+                "expires_at": int(time.time()) + self.refresh_token_ttl,
                 "resource": resource,
                 "subject": subject,
             },

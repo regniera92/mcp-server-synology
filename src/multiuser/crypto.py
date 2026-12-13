@@ -3,6 +3,17 @@
 Ported from the sibling zimbra-mcp multi-user work; the state store keeps
 OAuth clients, refresh tokens and per-user DSM sessions, and every value in
 it goes through this module first.
+
+Key resolution order (SECURITY_REVIEW S-09): the explicit argument, then
+`MCP_STATE_KEY` (the name MULTI_USER_PLAN §7 documents), then the deprecated
+`SYNOLOGY_STATE_KEY` alias kept for zimbra parity, then a generated key file
+inside the state directory. A generated key beside the ciphertext protects
+against disk leaks, not against readers of the state directory itself — the
+docs say so, and `store_passwords` defaults to False for the same reason.
+
+File hardening (SECURITY_REVIEW S-09): the state directory is forced to 0700
+and the key file is created 0600 from the start (O_EXCL + mode, never
+write-then-chmod, so the secret never exists with looser permissions).
 """
 
 import os
@@ -10,7 +21,8 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
-_KEY_ENV = "SYNOLOGY_STATE_KEY"
+_KEY_ENV = "MCP_STATE_KEY"
+_LEGACY_KEY_ENV = "SYNOLOGY_STATE_KEY"  # deprecated alias, kept for zimbra parity
 _KEY_ERROR = "Invalid encryption key: expected a 32-byte url-safe base64 Fernet key"
 
 
@@ -41,22 +53,36 @@ class StateEncryption:
             raise ValueError("Encrypted data cannot be decrypted: wrong key or corrupted store") from e
 
 
-def load_or_create_encryption(state_dir: Path, env_key: str | None = None) -> StateEncryption:
-    """Return the state encryption, from ``env_key``/SYNOLOGY_STATE_KEY or a key file.
+def _environment_key() -> str | None:
+    """MCP_STATE_KEY wins; the legacy SYNOLOGY_STATE_KEY is a documented alias."""
+    return os.getenv(_KEY_ENV) or os.getenv(_LEGACY_KEY_ENV)
 
-    On first use a new key is generated and saved as ``state_dir/key`` with mode
-    0600. An explicit key (argument or environment) always takes precedence.
+
+def load_or_create_encryption(state_dir: Path, env_key: str | None = None) -> StateEncryption:
+    """Return the state encryption, from ``env_key``/MCP_STATE_KEY or a key file.
+
+    On first use a new key is generated and saved as ``state_dir/key`` created
+    0600 from the start; the state directory itself is forced to 0700. An
+    explicit key (argument or environment) always takes precedence.
     """
-    key = env_key if env_key is not None else os.getenv(_KEY_ENV)
+    key = env_key if env_key is not None else _environment_key()
     if key:
         return StateEncryption(key)
 
     state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
     key_file = state_dir / "key"
     if key_file.exists():
         return StateEncryption(key_file.read_text().strip())
 
     key = Fernet.generate_key()
-    key_file.write_bytes(key)
-    os.chmod(key_file, 0o600)
+    try:
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # Another process won the race; use its secret.
+        return StateEncryption(key_file.read_text().strip())
+    try:
+        os.write(fd, key)
+    finally:
+        os.close(fd)
     return StateEncryption(key)

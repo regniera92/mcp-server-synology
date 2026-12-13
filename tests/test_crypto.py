@@ -38,6 +38,7 @@ class TestStateEncryption:
 
 class TestLoadOrCreateEncryption:
     def test_creates_key_file_with_restricted_mode(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("MCP_STATE_KEY", raising=False)
         monkeypatch.delenv("SYNOLOGY_STATE_KEY", raising=False)
         state_dir = tmp_path / "state"
 
@@ -48,7 +49,19 @@ class TestLoadOrCreateEncryption:
         assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
         assert encryption.decrypt(encryption.encrypt("x")) == "x"
 
+    def test_state_dir_is_restricted_to_owner(self, tmp_path, monkeypatch):
+        """SECURITY_REVIEW S-09: the generated key lives in the state
+        directory, so the directory itself must be 0700."""
+        monkeypatch.delenv("MCP_STATE_KEY", raising=False)
+        monkeypatch.delenv("SYNOLOGY_STATE_KEY", raising=False)
+        state_dir = tmp_path / "state"
+
+        load_or_create_encryption(state_dir)
+
+        assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+
     def test_reuses_existing_key_file(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("MCP_STATE_KEY", raising=False)
         monkeypatch.delenv("SYNOLOGY_STATE_KEY", raising=False)
         state_dir = tmp_path / "state"
 
@@ -59,15 +72,41 @@ class TestLoadOrCreateEncryption:
 
     def test_env_key_takes_precedence(self, tmp_path, monkeypatch):
         key = Fernet.generate_key().decode()
-        monkeypatch.setenv("SYNOLOGY_STATE_KEY", key)
+        monkeypatch.setenv("MCP_STATE_KEY", key)
 
         encryption = load_or_create_encryption(tmp_path / "state", env_key=None)
 
         assert not (tmp_path / "state" / "key").exists()
         assert encryption.decrypt(encryption.encrypt("x")) == "x"
 
+    def test_legacy_env_key_still_accepted(self, tmp_path, monkeypatch):
+        """SYNOLOGY_STATE_KEY is the deprecated alias kept for zimbra parity;
+        MCP_STATE_KEY (MULTI_USER_PLAN §7) is the documented name."""
+        key = Fernet.generate_key().decode()
+        monkeypatch.setenv("SYNOLOGY_STATE_KEY", key)
+        monkeypatch.delenv("MCP_STATE_KEY", raising=False)
+
+        encryption = load_or_create_encryption(tmp_path / "state")
+
+        assert not (tmp_path / "state" / "key").exists()
+        assert encryption.decrypt(encryption.encrypt("x")) == "x"
+
+    def test_mcp_state_key_wins_over_legacy_alias(self, tmp_path, monkeypatch):
+        primary = Fernet.generate_key().decode()
+        legacy = Fernet.generate_key().decode()
+        monkeypatch.setenv("MCP_STATE_KEY", primary)
+        monkeypatch.setenv("SYNOLOGY_STATE_KEY", legacy)
+
+        encryption = load_or_create_encryption(tmp_path / "state")
+
+        # The key must decrypt as the primary one; a token encrypted with the
+        # legacy key would fail to decrypt.
+        probe = StateEncryption(legacy).encrypt("x")
+        with pytest.raises(ValueError, match="cannot be decrypted"):
+            encryption.decrypt(probe)
+
     def test_explicit_env_key_argument_wins_over_environment(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("SYNOLOGY_STATE_KEY", Fernet.generate_key().decode())
+        monkeypatch.setenv("MCP_STATE_KEY", Fernet.generate_key().decode())
         explicit = Fernet.generate_key().decode()
 
         encryption = load_or_create_encryption(tmp_path / "state", env_key=explicit)
@@ -76,11 +115,12 @@ class TestLoadOrCreateEncryption:
         assert encryption.decrypt(encryption.encrypt("x")) == "x"
 
     def test_invalid_env_key_raises(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("SYNOLOGY_STATE_KEY", "garbage")
+        monkeypatch.setenv("MCP_STATE_KEY", "garbage")
         with pytest.raises(ValueError, match="Invalid encryption key"):
             load_or_create_encryption(Path(tmp_path) / "state")
 
     def test_invalid_key_file_raises(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("MCP_STATE_KEY", raising=False)
         monkeypatch.delenv("SYNOLOGY_STATE_KEY", raising=False)
         state_dir = tmp_path / "state"
         state_dir.mkdir()
